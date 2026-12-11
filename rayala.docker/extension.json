@@ -1,0 +1,53 @@
+{
+    "id": "rayala.docker",
+    "name": "Docker",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "The machine's containers and images in a panel: start, stop and restart a container, read its logs in a buffer or follow them in the Output panel, inspect it, remove it.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": [
+        "onPanel:docker.items",
+        "onCommand:docker.container",
+        "onCommand:docker.image",
+        "onCommand:docker.refresh"
+    ],
+    "events": ["settings"],
+    "permissions": ["process"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/docker"],
+            "macos-x86_64": ["bin/macos-x86_64/docker"],
+            "linux-x86_64": ["bin/linux-x86_64/docker"],
+            "linux-aarch64": ["bin/linux-aarch64/docker"],
+            "windows-x86_64": ["bin/windows-x86_64/docker.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/docker.exe"]
+        },
+        "dev": ["ray", "run", "server/docker.ray"]
+    },
+    "contributes": {
+        "panels": [{ "id": "docker.items", "title": "Docker", "kind": "tree" }],
+        "commands": [
+            { "id": "docker.container", "title": "Docker: Containers…", "run": "service" },
+            { "id": "docker.image", "title": "Docker: Images…", "run": "service" },
+            { "id": "docker.refresh", "title": "Docker: Refresh", "run": "service" },
+            { "id": "docker.stop_logs", "title": "Docker: Stop Following the Logs", "run": "service" }
+        ],
+        "settings": {
+            "docker.command": {
+                "type": "string",
+                "default": "docker",
+                "description": "The program that is asked, and arguments to put before every other, separated by spaces: docker, nerdctl, docker --context remote."
+            },
+            "docker.refresh_seconds": {
+                "type": "integer",
+                "default": 15,
+                "description": "How often the lists are asked again once the panel has been drawn. 0 for never: only after something is done, and with Docker: Refresh."
+            },
+            "docker.log_lines": {
+                "type": "integer",
+                "default": 1000,
+                "description": "How many of a container's last lines Logs opens."
+            }
+        }
+    }
+}

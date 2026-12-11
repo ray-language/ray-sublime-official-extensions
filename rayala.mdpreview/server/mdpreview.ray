@@ -1,0 +1,669 @@
+// Markdown Preview+'s service: an extension's own program, in raylang,
+// built with `ray build --native` (make example-extension).
+//
+//   mdpreview.open         a web sheet (ui/preview.html) beside a Markdown
+//                          file, which draws it: the service hands the page
+//                          the text, the editor's own with what is not
+//                          saved yet, and again whenever it changes
+//   the engines            Mermaid (diagrams) and KaTeX (formulas) are not
+//                          part of the editor nor of this extension: the
+//                          first document that needs one asks, and it is
+//                          downloaded once, a version named here, checked
+//                          against its SHA-256 and kept in the cache
+//                          folder. The page is handed its source and runs
+//                          it inside its frame, which reaches nothing
+//   pictures               a file beside the document is read here and
+//                          handed over as a data: URL, the only kind the
+//                          frame may show
+//
+// Only the loop writes to stdout, and no fiber calls a closure made in the
+// function that spawned it (findings #584).
+
+import std/base64;
+import std/crypto;
+import std/fs;
+import std/hex;
+import std/io;
+import std/json;
+import net/http;
+
+struct State {
+    cdn: string,
+    cache: string,
+    next_id: int,
+    waiting: Map<int, Waiting>,
+    events: Channel<Event>,
+    // The open previews: which file each shows.
+    shown: Map<int, string>,
+    // The engines read so far, by name; the ones on their way, with the
+    // previews that wait for each; the ones the reader said no to.
+    sources: Map<string, string>,
+    fetching: Map<string, bool>,
+    wanted: [Want],
+    declined: Map<string, bool>,
+}
+
+struct Event {
+    input: Option<bytes>,
+    fetched: Option<Fetched>,
+}
+
+struct Fetched {
+    name: string,
+    source: string,
+    error: string,
+}
+
+struct Want {
+    instance: int,
+    name: string,
+}
+
+struct Waiting {
+    purpose: string,
+    instance: int,
+    name: string,
+}
+
+// An engine: what it is called, the file of the package that is fetched,
+// how big it is, and the SHA-256 it must have.
+struct Engine {
+    name: string,
+    title: string,
+    file: string,
+    size: string,
+    sha256: string,
+}
+
+const MAX_PICTURE: int = 4194304;
+
+const FETCH_TIMEOUT_MS: int = 60000;
+
+fn engines() -> [Engine] {
+    [
+        Engine {
+            name: "mermaid",
+            title: "Mermaid 11.4.1",
+            file: "mermaid@11.4.1/dist/mermaid.min.js",
+            size: "2.5 MB",
+            sha256: "a43bc1afd446f9c4cc66ac5dd45d02e8d65e26fc5344ec0ef787f88d6ddb6f9e"
+        },
+        Engine {
+            name: "katex",
+            title: "KaTeX 0.16.11",
+            file: "katex@0.16.11/dist/katex.min.js",
+            size: "275 KB",
+            sha256: "e6bfe5deebd4c7ccd272055bab63bd3ab2c73b907b6e6a22d352740a81381fd4"
+        }
+    ]
+}
+
+fn engine_named(name: string) -> Option<Engine> {
+    for e in engines() {
+        if (e.name == name) {
+            return Option.Some(e);
+        }
+    }
+    Option.None
+}
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        cdn: "",
+        cache: "",
+        next_id: 1,
+        waiting: Map.new(),
+        events: Channel.new(),
+        shown: Map.new(),
+        sources: Map.new(),
+        fetching: Map.new(),
+        wanted: [],
+        declined: Map.new()
+    };
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(events, Event { input: chunk, fetched: Option.None });
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 1000);
+        var draining = true;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    match (ev.fetched) {
+                        Option.Some(got) => fetched(st, got),
+                        Option.None => match (ev.input) {
+                            Option.Some(chunk) => {
+                                buf = buf + chunk;
+                            },
+                            Option.None => {
+                                running = false;
+                            },
+                        },
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (st.waiting.get(asked)) {
+            Option.Some(w) => {
+                st.waiting.remove(asked);
+                let failed = json.member(msg, "error").is_some();
+                answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull), failed);
+            },
+            Option.None => { },
+        }
+        return;
+    }
+    let path = json.get_string(params, "path").unwrap_or("");
+    if (method == "initialize") {
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        reply(id, "{\"capabilities\": {}}");
+    } else if (method == "ray/didChangeSettings") {
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+    } else if (method == "ray/runCommand") {
+        reply(id, "null");
+        let file = json.get_string(json.member(params, "context").unwrap_or(json.Json.JNull), "path")
+            .unwrap_or("");
+        if (file == "") {
+            note("Markdown Preview+: run it on a Markdown file");
+            return;
+        }
+        ask(
+            st,
+            "ray/openSheet",
+            json.obj()
+                .field("sheet", "mdpreview.view")
+                .field("title", "${name_of(file)} · preview")
+                .field("context", file)
+                .render(),
+            Waiting { purpose: "opened", instance: -1, name: "" }
+        );
+    } else if (method == "ray/viewMessage") {
+        page_said(
+            st,
+            json.get_int(params, "instance").unwrap_or(-1),
+            json.get_string(params, "context").unwrap_or(""),
+            json.member(params, "message").unwrap_or(json.Json.JNull)
+        );
+    } else if (method == "ray/didChange" || method == "ray/didSave") {
+        for instance in st.shown.keys() {
+            if (st.shown.get(instance).unwrap_or("") == path) {
+                read_for(st, instance, path);
+            }
+        }
+    } else if (method == "ray/activate" || method == "initialized" || method == "ray/cancelProgress") {
+        // Nothing until something is asked.
+    } else if (method == "shutdown") {
+        reply(id, "null");
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+fn take_settings(st: State, settings: json.Json) -> unit {
+    let cdn = json.get_string(settings, "mdpreview.cdn").unwrap_or("").trim();
+    var base = if (cdn == "") { "https://cdn.jsdelivr.net/npm" } else { cdn };
+    while (base.ends_with("/")) {
+        base = base.substring(0, base.len() - 1);
+    }
+    st.cdn = base;
+    let cache = json.get_string(settings, "mdpreview.cache_dir").unwrap_or("").trim();
+    st.cache = if (cache != "") {
+        cache
+    } else {
+        match (fs.cache_dir("ray-sublime-mdpreview")) {
+            Result.Ok(dir) => dir,
+            Result.Err(_e) => "${fs.temp_dir()}/ray-sublime-mdpreview",
+        }
+    };
+}
+
+fn name_of(path: string) -> string {
+    let parts = path.replace("\\", "/").split("/");
+    parts[parts.len() - 1]
+}
+
+fn folder_of(path: string) -> string {
+    let clean = path.replace("\\", "/");
+    match (clean.last_index_of("/")) {
+        Option.Some(at) => clean.substring(0, at),
+        Option.None => "",
+    }
+}
+
+fn read_for(st: State, instance: int, path: string) -> unit {
+    ask(
+        st,
+        "ray/readFile",
+        json.obj().field("path", path).render(),
+        Waiting { purpose: "text", instance: instance, name: path }
+    );
+}
+
+fn post(st: State, instance: int, message: json.Obj) -> unit {
+    ask(
+        st,
+        "ray/postMessage",
+        json.obj().field("instance", instance).field("message", message).render(),
+        Waiting { purpose: "posted", instance: instance, name: "" }
+    );
+}
+
+fn page_said(st: State, instance: int, context: string, message: json.Json) -> unit {
+    let kind = json.get_string(message, "type").unwrap_or("");
+    if (kind == "ready") {
+        st.shown.insert(instance, context);
+        read_for(st, instance, context);
+    } else if (kind == "need") {
+        engine_wanted(
+            st,
+            instance,
+            json.get_string(message, "engine").unwrap_or(""),
+            json.get_bool(message, "ask").unwrap_or(false)
+        );
+    } else if (kind == "picture") {
+        let src = json.get_string(message, "src").unwrap_or("");
+        post(
+            st,
+            instance,
+            json.obj()
+                .field("type", "picture")
+                .field("src", src)
+                .field("data", picture_of(st.shown.get(instance).unwrap_or(context), src))
+        );
+    } else if (kind == "link") {
+        let href = json.get_string(message, "href").unwrap_or("");
+        let target = beside(st.shown.get(instance).unwrap_or(context), href);
+        if (target != "" && fs.is_file(target)) {
+            ask(
+                st,
+                "ray/showDocument",
+                json.obj().field("path", target).render(),
+                Waiting { purpose: "shown", instance: -1, name: "" }
+            );
+        } else {
+            note("Markdown Preview+: ${href}");
+        }
+    }
+}
+
+// A path a document names, beside the document: "" for what is not a file
+// of the disk (a URL, an anchor).
+pub fn beside(document: string, href: string) -> string {
+    var rel = href;
+    match (rel.index_of("#")) {
+        Option.Some(at) => {
+            rel = rel.substring(0, at);
+        },
+        Option.None => { },
+    }
+    match (rel.index_of("?")) {
+        Option.Some(at) => {
+            rel = rel.substring(0, at);
+        },
+        Option.None => { },
+    }
+    if (rel == ""
+        || rel.contains("://")
+        || rel.starts_with("mailto:")
+        || rel.starts_with("data:")) {
+        return "";
+    }
+    rel = rel.replace("%20", " ");
+    if (rel.starts_with("/")) {
+        return rel;
+    }
+    var parts = folder_of(document).split("/");
+    for piece in rel.split("/") {
+        if (piece == "..") {
+            if (parts.len() > 1) {
+                parts = parts.slice(0, parts.len() - 1);
+            }
+        } else if (piece != "." && piece != "") {
+            parts.push(piece);
+        }
+    }
+    parts.join("/")
+}
+
+// A picture beside the document as a data: URL; "" for one that is not
+// there, is too big, or is not a kind of picture a page shows.
+fn picture_of(document: string, src: string) -> string {
+    let path = beside(document, src);
+    let lower = path.to_lower();
+    var kind = "";
+    for pair in [
+        (".png", "image/png"),
+        (".jpg", "image/jpeg"),
+        (".jpeg", "image/jpeg"),
+        (".gif", "image/gif"),
+        (".webp", "image/webp"),
+        (".svg", "image/svg+xml")
+    ] {
+        if (lower.ends_with(pair.0)) {
+            kind = pair.1;
+        }
+    }
+    if (path == "" || kind == "" || fs.file_size(path).unwrap_or(MAX_PICTURE + 1) > MAX_PICTURE) {
+        return "";
+    }
+    match (fs.read_file_bytes(path)) {
+        Result.Ok(data) => "data:${kind};base64,${base64.base64(data)}",
+        Result.Err(_e) => "",
+    }
+}
+
+fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
+    if (w.purpose == "text") {
+        if (failed) {
+            post(
+                st,
+                w.instance,
+                json.obj()
+                    .field("type", "error")
+                    .field("message", "${name_of(w.name)} could not be read")
+            );
+            return;
+        }
+        post(
+            st,
+            w.instance,
+            json.obj()
+                .field("type", "doc")
+                .field("name", name_of(w.name))
+                .field("text", json.get_string(result, "text").unwrap_or(""))
+        );
+    } else if (w.purpose == "posted") {
+        // A preview that is closed is told nothing more.
+        if (failed) {
+            st.shown.remove(w.instance);
+        }
+    } else if (w.purpose == "download") {
+        let yes = json.get_string(result, "action").unwrap_or("") == "download";
+        if (failed || !yes) {
+            st.declined.insert(w.name, true);
+            let waiting = take_wanted(st, w.name);
+            for instance in waiting {
+                missing(st, instance, w.name, "not downloaded");
+            }
+            return;
+        }
+        match (engine_named(w.name)) {
+            Option.Some(e) => start_fetch(st, e),
+            Option.None => { },
+        }
+    }
+}
+
+// --- the engines ---
+
+fn engine_wanted(st: State, instance: int, name: string, force: bool) -> unit {
+    let e = match (engine_named(name)) {
+        Option.Some(v) => v,
+        Option.None => {
+            return;
+        },
+    };
+    match (st.sources.get(name)) {
+        Option.Some(source) => {
+            hand(st, instance, name, source);
+            return;
+        },
+        Option.None => { },
+    }
+    // Kept from another day: read, and checked again, since it is a file
+    // anyone could have changed.
+    let kept = "${st.cache}/${name}.js";
+    if (fs.is_file(kept)) {
+        match (fs.read_file_bytes(kept)) {
+            Result.Ok(data) => {
+                if (hex.hex_encode(crypto.sha256(data)) == e.sha256) {
+                    let source = from_utf8(data).unwrap_or("");
+                    st.sources.insert(name, source);
+                    hand(st, instance, name, source);
+                    return;
+                }
+            },
+            Result.Err(_e) => { },
+        }
+    }
+    if (st.declined.get(name).unwrap_or(false) && !force) {
+        missing(st, instance, name, "not downloaded");
+        return;
+    }
+    let already = waits(st, name);
+    st.wanted.push(Want { instance: instance, name: name });
+    if (already || st.fetching.get(name).unwrap_or(false)) {
+        return;
+    }
+    ask(
+        st,
+        "ray/quickPick",
+        json.obj()
+            .field("title", "This document needs ${e.title}, which is not part of the editor")
+            .field("items", json.arr()
+            .item(json.obj()
+            .field("label", "Download ${e.title} (${e.size})")
+            .field("detail", "once, from ${host_of(st.cdn)}")
+            .field("action", "download"))
+            .item(json.obj().field("label", "Not Now").field("action", "no")))
+            .render(),
+        Waiting { purpose: "download", instance: -1, name: name }
+    );
+}
+
+fn waits(st: State, name: string) -> bool {
+    for w in st.wanted {
+        if (w.name == name) {
+            return true;
+        }
+    }
+    false
+}
+
+// The previews that wait for an engine, taken off the list.
+fn take_wanted(st: State, name: string) -> [int] {
+    var out: [int] = [];
+    var rest: [Want] = [];
+    for w in st.wanted {
+        if (w.name == name) {
+            if (!out.contains(w.instance)) {
+                out.push(w.instance);
+            }
+        } else {
+            rest.push(w);
+        }
+    }
+    st.wanted = rest;
+    out
+}
+
+pub fn host_of(url: string) -> string {
+    let rest = match (url.index_of("://")) {
+        Option.Some(at) => url.substring(at + 3, url.len()),
+        Option.None => url,
+    };
+    match (rest.index_of("/")) {
+        Option.Some(at) => rest.substring(0, at),
+        Option.None => rest,
+    }
+}
+
+fn hand(st: State, instance: int, name: string, source: string) -> unit {
+    post(
+        st,
+        instance,
+        json.obj().field("type", "engine").field("name", name).field("source", source)
+    );
+}
+
+fn missing(st: State, instance: int, name: string, why: string) -> unit {
+    post(st, instance, json.obj().field("type", "no-engine").field("name", name).field("why", why));
+}
+
+fn start_fetch(st: State, e: Engine) -> unit {
+    st.fetching.insert(e.name, true);
+    st.declined.remove(e.name);
+    tell(
+        "ray/progress",
+        json.obj()
+            .field("token", "engine-${e.name}")
+            .field("title", "Downloading ${e.title}")
+            .render()
+    );
+    let url = "${st.cdn}/${e.file}";
+    let cache = st.cache;
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        send(events, Event { input: Option.None, fetched: Option.Some(fetch(e, url, cache)) });
+    });
+}
+
+// The engine, downloaded: refused unless it is byte for byte the one named
+// here, and kept for the next time.
+fn fetch(e: Engine, url: string, cache: string) -> Fetched {
+    let nothing: [int] = [];
+    let headers: Map<string, string> = Map.new();
+    let r = match (http.request_bytes("GET", url, bytes_of(nothing), headers, FETCH_TIMEOUT_MS)) {
+        Result.Ok(v) => v,
+        Result.Err(err) => {
+            return Fetched {
+                name: e.name,
+                source: "",
+                error: "${host_of(url)} could not be reached: ${err}"
+            };
+        },
+    };
+    if (r.status != 200) {
+        return Fetched { name: e.name, source: "", error: "${host_of(url)} answered ${r.status}" };
+    }
+    if (hex.hex_encode(crypto.sha256(r.body)) != e.sha256) {
+        return Fetched {
+            name: e.name,
+            source: "",
+            error: "what ${host_of(url)} sent is not ${e.title} as it was published: it was not kept or run"
+        };
+    }
+    let _d = fs.mkdir(cache);
+    let _w = fs.write_file_bytes("${cache}/${e.name}.js", r.body);
+    Fetched { name: e.name, source: from_utf8(r.body).unwrap_or(""), error: "" }
+}
+
+fn fetched(st: State, got: Fetched) -> unit {
+    st.fetching.remove(got.name);
+    tell(
+        "ray/progress",
+        json.obj().field("token", "engine-${got.name}").field("done", true).render()
+    );
+    let waiting = take_wanted(st, got.name);
+    if (got.error != "") {
+        note("Markdown Preview+: ${got.error}");
+        for instance in waiting {
+            missing(st, instance, got.name, got.error);
+        }
+        return;
+    }
+    st.sources.insert(got.name, got.source);
+    for instance in waiting {
+        hand(st, instance, got.name, got.source);
+    }
+}
+
+// --- the wire ---
+
+fn ask(st: State, method: string, params: string, w: Waiting) -> unit {
+    let id = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(id, w);
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": ${quoted(method)}, \"params\": ${params}}"
+    );
+}
+
+fn note(text: string) -> unit {
+    tell("ray/showMessage", json.obj().field("message", text).render());
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}

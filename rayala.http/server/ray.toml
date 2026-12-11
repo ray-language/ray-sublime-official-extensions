@@ -1,0 +1,9 @@
+# The HTTP client's service is a project of its own: it needs the net package
+# (an HTTP and HTTPS client), which the editor does not.
+[package]
+name = "rayala-http"
+version = "0.1.0"
+raylang = "1.27.132"
+
+[dependencies]
+net = "^0.18.2"

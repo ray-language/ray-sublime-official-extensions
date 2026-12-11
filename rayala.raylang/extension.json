@@ -1,0 +1,67 @@
+{
+    "id": "rayala.raylang",
+    "name": "raylang Toolkit",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "What the raylang language server does not do: the project's tests in a panel, run one, a file's or all of them, failures where they happened; the index's packages added and removed; the standard library's documentation in a sheet.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": [
+        "onFolder:ray.toml",
+        "onPanel:raylang.project",
+        "onSheet:raylang.doc",
+        "onCommand:raylang.run_all",
+        "onCommand:raylang.run_file",
+        "onCommand:raylang.run_test",
+        "onCommand:raylang.add_package",
+        "onCommand:raylang.remove_package",
+        "onCommand:raylang.lookup",
+        "onCommand:raylang.stop"
+    ],
+    "events": ["settings", "save"],
+    "permissions": ["process", "files"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/raylang"],
+            "macos-x86_64": ["bin/macos-x86_64/raylang"],
+            "linux-x86_64": ["bin/linux-x86_64/raylang"],
+            "linux-aarch64": ["bin/linux-aarch64/raylang"],
+            "windows-x86_64": ["bin/windows-x86_64/raylang.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/raylang.exe"]
+        },
+        "dev": ["ray", "run", "server/raylang.ray"]
+    },
+    "contributes": {
+        "sheets": [
+            { "id": "raylang.doc", "title": "raylang docs", "kind": "web", "html": "ui/doc.html" }
+        ],
+        "panels": [{ "id": "raylang.project", "title": "raylang", "kind": "tree" }],
+        "commands": [
+            { "id": "raylang.run_all", "title": "raylang: Run All Tests", "run": "service" },
+            { "id": "raylang.run_file", "title": "raylang: Run Tests in File", "run": "service" },
+            { "id": "raylang.run_test", "title": "raylang: Run Test at the Caret", "run": "service" },
+            { "id": "raylang.open_test", "title": "raylang: Go to Test", "run": "service" },
+            { "id": "raylang.stop", "title": "raylang: Stop the Tests", "run": "service" },
+            { "id": "raylang.add_package", "title": "raylang: Add Package…", "run": "service" },
+            { "id": "raylang.remove_package", "title": "raylang: Remove Package…", "run": "service" },
+            { "id": "raylang.lookup", "title": "raylang: Look Up Symbol…", "run": "service" }
+        ],
+        "menus": {
+            "editor_context": [
+                { "command": "raylang.run_test", "files": ["*.ray"] },
+                { "command": "raylang.lookup", "files": ["*.ray"] }
+            ]
+        },
+        "settings": {
+            "raylang.test_command": {
+                "type": "string",
+                "default": "ray test ${file} ${filter}",
+                "description": "How tests are run, in the open folder. Words are split at spaces; ${file} is the test file (empty for all) and ${filter} the test's name (empty for a whole file); a word left empty is dropped. A project with its own target: make test FILTER=${file}"
+            },
+            "raylang.test_on_save": {
+                "type": "boolean",
+                "default": false,
+                "description": "Run a test file's tests when it is saved."
+            }
+        }
+    }
+}

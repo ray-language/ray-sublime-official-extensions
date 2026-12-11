@@ -1,0 +1,38 @@
+{
+    "id": "rayala.tasks",
+    "name": "Task Runner",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "The project's tasks in a panel: the Makefile's targets, package.json's scripts and ray's own commands. Run one, watch it in the Output panel, stop it from the status bar.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": [
+        "onPanel:tasks.list",
+        "onCommand:tasks.run",
+        "onCommand:tasks.rerun",
+        "onCommand:tasks.stop",
+        "onCommand:tasks.output"
+    ],
+    "events": ["save"],
+    "permissions": ["process", "files"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/tasks"],
+            "macos-x86_64": ["bin/macos-x86_64/tasks"],
+            "linux-x86_64": ["bin/linux-x86_64/tasks"],
+            "linux-aarch64": ["bin/linux-aarch64/tasks"],
+            "windows-x86_64": ["bin/windows-x86_64/tasks.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/tasks.exe"]
+        },
+        "dev": ["ray", "run", "server/tasks.ray"]
+    },
+    "contributes": {
+        "panels": [{ "id": "tasks.list", "title": "Tasks", "kind": "tree" }],
+        "commands": [
+            { "id": "tasks.run", "title": "Tasks: Run Task…", "run": "service" },
+            { "id": "tasks.rerun", "title": "Tasks: Run Last Task Again", "run": "service" },
+            { "id": "tasks.stop", "title": "Tasks: Stop the Running Task", "run": "service" },
+            { "id": "tasks.output", "title": "Tasks: Show Last Output", "run": "service" },
+            { "id": "tasks.run_node", "title": "Tasks: Run This Task", "run": "service" }
+        ]
+    }
+}

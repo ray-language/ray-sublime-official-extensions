@@ -1,0 +1,53 @@
+<!--
+  rayala.raylang's documentation sheet: what `ray mcp`'s ray_doc says about a
+  symbol (`json.parse`) or a module (`std/json`, its whole surface). The
+  frame cannot reach the network or the disk: the service sends the text.
+
+    to the service     {type: "ready"}                 the frame is up
+                       {type: "lookup", symbol}        another symbol
+    from the service   {type: "doc", symbol, text}
+                       {type: "error", message}
+-->
+<style>
+  body { padding: 14px 20px; font-size: 13px; }
+  form { display: flex; gap: 6px; margin: 0 0 12px; }
+  input { flex: 1; font-family: var(--font-mono); font-size: 12px; padding: 3px 6px;
+          background: var(--field); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; }
+  h1 { font-size: 14px; font-weight: 600; font-family: var(--font-mono); margin: 0 0 8px; }
+  pre { white-space: pre-wrap; word-wrap: break-word; font-family: var(--font-mono); font-size: 12px; line-height: 1.5;
+        margin: 0; color: var(--fg); }
+  .note { color: var(--panelhead); font-style: italic; }
+  .error { color: var(--danger); }
+</style>
+<body>
+  <form id="ask"><input id="symbol" placeholder="json.parse, std/json, len…" autocomplete="off"><button>Look up</button></form>
+  <h1 id="title"></h1>
+  <div id="doc"><p class="note">Asking ray mcp…</p></div>
+<script>
+  const doc = document.getElementById("doc");
+  const input = document.getElementById("symbol");
+  document.getElementById("ask").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const s = input.value.trim();
+    if (!s) return;
+    doc.innerHTML = '<p class="note">Asking ray mcp…</p>';
+    ray.post({ type: "lookup", symbol: s });
+  });
+  ray.onMessage((m) => {
+    doc.textContent = "";
+    if (m.type === "doc") {
+      document.getElementById("title").textContent = m.symbol;
+      input.value = m.symbol;
+      const pre = document.createElement("pre");
+      pre.textContent = m.text;
+      doc.appendChild(pre);
+    } else if (m.type === "error") {
+      const p = document.createElement("p");
+      p.className = "error";
+      p.textContent = m.message;
+      doc.appendChild(p);
+    }
+  });
+  ray.post({ type: "ready" });
+</script>
+</body>

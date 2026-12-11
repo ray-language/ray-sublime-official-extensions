@@ -1,0 +1,712 @@
+// The CSV viewer's service: an extension's own program, in raylang, built
+// with `ray build --native` (make example-extension).
+//
+// A CSV or TSV file as a table, beside its text. It does not claim the
+// files — they go on opening as text — so the table is a query sheet
+// (csv.table), opened by CSV: Open as Table on the file (ray/openSheet with
+// "run": true, the file's path as its context). What the reader writes over
+// the rows is the filter, a condition a line, all of them to hold:
+//
+//     city = Lima          a column compared: = != > >= < <= (numbers as
+//     total >= 100         numbers), ~ for "contains"
+//     name ~ ana
+//     garcía               anything else: text found in any column
+//     # a comment
+//
+// The rows are paged and sorted here (ray/tableRows), by a column the
+// reader clicks: as numbers when every value of it is one.
+//
+// A file is read in a fiber and kept until it changes on disk; the requests
+// that came for it meanwhile wait. Only the loop writes to stdout, and no
+// fiber calls a closure made in the function that spawned it (findings
+// #584).
+
+import std/fs;
+import std/io;
+import std/json;
+import std/time;
+
+struct State {
+    folder: string,
+    next_id: int,
+    events: Channel<Event>,
+    // The file last read.
+    table: Sheet,
+    // The path being read, and the requests waiting for it.
+    loading: string,
+    started: int,
+    said: int,
+    parked: [Parked],
+}
+
+struct Event {
+    input: Option<bytes>,
+    loaded: Option<Sheet>,
+}
+
+struct Parked {
+    id: json.Json,
+    params: json.Json,
+}
+
+// A file, read: its path and what it was on disk (size and time), the
+// header, each column's kind ("number" or "text"), the rows, or why not.
+struct Sheet {
+    path: string,
+    stamp: string,
+    header: [string],
+    kinds: [string],
+    rows: [[string]],
+    error: string,
+}
+
+// A line of the filter: a column (-1: any) and how its value is compared.
+struct Cond {
+    column: int,
+    op: string,
+    value: string,
+}
+
+const MAX_BYTES: int = 67108864;
+
+const OPS: [string] = ["!=", ">=", "<=", "=", ">", "<", "~"];
+
+const START: string = "# Every row. Write a filter a line and run it (the Run button):\n#   city = Lima      total >= 100      name ~ ana      or any text to find\n";
+
+fn no_sheet() -> Sheet {
+    Sheet { path: "", stamp: "", header: [], kinds: [], rows: [], error: "" }
+}
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        folder: "",
+        next_id: 1,
+        events: Channel.new(),
+        table: no_sheet(),
+        loading: "",
+        started: 0,
+        said: 0,
+        parked: []
+    };
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(events, Event { input: chunk, loaded: Option.None });
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 250);
+        var draining = true;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    match (ev.loaded) {
+                        Option.Some(sheet) => file_read(st, sheet),
+                        Option.None => match (ev.input) {
+                            Option.Some(chunk) => {
+                                buf = buf + chunk;
+                            },
+                            Option.None => {
+                                running = false;
+                            },
+                        },
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        tell_progress(st);
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "initialize") {
+        st.folder = json.get_string(params, "folder").unwrap_or("");
+        reply(id, "{\"capabilities\": {}}");
+    } else if (method == "ray/runCommand") {
+        reply(id, "null");
+        let context = json.member(params, "context").unwrap_or(json.Json.JNull);
+        let path = json.get_string(context, "path").unwrap_or("");
+        if (path == "") {
+            note("CSV: run it on a .csv or .tsv file (its tab's menu, or with the file in front)");
+            return;
+        }
+        let parts = path.split("/");
+        let request = st.next_id;
+        st.next_id = st.next_id + 1;
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${request}, \"method\": \"ray/openSheet\", \"params\": ${json.obj().field("sheet", "csv.table").field("title", "${parts[parts.len() - 1]} · table").field("text", START).field("context", path).field("run", true).render()}}"
+        );
+    } else if (method == "ray/tableRows") {
+        let path = json.get_string(params, "context").unwrap_or("");
+        let stamp = stamp_of(path);
+        if (st.table.path == path && st.table.stamp == stamp && stamp != "") {
+            answer(st, id, params);
+            return;
+        }
+        st.parked.push(Parked { id: id, params: params });
+        if (st.loading == "") {
+            st.loading = path;
+            st.started = time.now();
+            st.said = 0;
+            let events = st.events;
+            let _f = spawn(fn() -> unit {
+                send(events, Event { input: Option.None, loaded: Option.Some(read_file(path)) });
+            });
+        }
+    } else if (method == "shutdown") {
+        reply(id, "null");
+    } else if (method == ""
+        || method == "ray/activate"
+        || method == "initialized"
+        || method == "ray/cancelProgress") {
+        // Answers to ray/openSheet, and nothing to do until asked.
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+// A file came in: kept, and the requests that waited answered — the ones
+// for another file start its own read.
+fn file_read(st: State, sheet: Sheet) -> unit {
+    st.table = sheet;
+    st.loading = "";
+    if (st.said > 0) {
+        tell("ray/progress", "{\"token\": \"csv\", \"done\": true}");
+    }
+    let parked = st.parked;
+    st.parked = [];
+    for p in parked {
+        let path = json.get_string(p.params, "context").unwrap_or("");
+        if (path == sheet.path) {
+            answer(st, p.id, p.params);
+        } else {
+            heard(
+                st,
+                json.parse("{\"id\": ${json.stringify(p.id)}, \"params\": ${json.stringify(p.params)}}")
+                    .unwrap_or(json.Json.JNull),
+                "ray/tableRows"
+            );
+        }
+    }
+}
+
+// Past a second of reading: said, naming the requests that wait, which
+// gives each its deadline again.
+fn tell_progress(st: State) -> unit {
+    if (st.loading == "") {
+        return;
+    }
+    let seconds = (time.now() - st.started) / 1000;
+    if (seconds > st.said) {
+        st.said = seconds;
+        for p in st.parked {
+            tell(
+                "ray/progress",
+                json.obj()
+                    .field("token", "csv")
+                    .field("request", json.as_int(p.id).unwrap_or(-1))
+                    .field("title", "Reading ${last_part(st.loading)}")
+                    .field("message", "${seconds} s")
+                    .render()
+            );
+        }
+    }
+}
+
+fn stamp_of(path: string) -> string {
+    match (fs.stat(path)) {
+        Result.Ok(s) => "${s.size}:${s.mtime_ms}",
+        Result.Err(_e) => "",
+    }
+}
+
+fn last_part(path: string) -> string {
+    let parts = path.split("/");
+    parts[parts.len() - 1]
+}
+
+// --- reading a file ---
+
+fn failed(path: string, why: string) -> Sheet {
+    Sheet { path: path, stamp: stamp_of(path), header: [], kinds: [], rows: [], error: why }
+}
+
+fn read_file(path: string) -> Sheet {
+    let size = match (fs.stat(path)) {
+        Result.Ok(s) => s.size,
+        Result.Err(_e) => {
+            return failed(path, "${path} is not there");
+        },
+    };
+    if (size > MAX_BYTES) {
+        return failed(
+            path,
+            "${last_part(path)} is over ${MAX_BYTES / 1048576} MB: too big to show as a table"
+        );
+    }
+    let stamp = stamp_of(path);
+    let text = match (fs.read_file(path)) {
+        Result.Ok(t) => t,
+        Result.Err(_e) => {
+            return failed(path, "${last_part(path)} is not text (UTF-8)");
+        },
+    };
+    let lower = path.to_lower();
+    let delimiter = if (lower.ends_with(".tsv") || lower.ends_with(".tab")) {
+        "\t"
+    } else if (lower.ends_with(".psv")) {
+        "|"
+    } else {
+        delimiter_of(text)
+    };
+    let all = parse(text, delimiter);
+    if (all.len() == 0) {
+        return Sheet { path: path, stamp: stamp, header: [], kinds: [], rows: [], error: "" };
+    }
+    // The widest row says how many columns; the first row names them.
+    var width = 0;
+    for row in all {
+        if (row.len() > width) {
+            width = row.len();
+        }
+    }
+    let header = header_of(all[0], width);
+    var rows: [[string]] = [];
+    var i = 1;
+    while (i < all.len()) {
+        var row = all[i];
+        while (row.len() < width) {
+            row.push("");
+        }
+        rows.push(row);
+        i = i + 1;
+    }
+    var kinds: [string] = [];
+    var c = 0;
+    while (c < width) {
+        kinds.push(if (numeric(rows, c)) { "number" } else { "text" });
+        c = c + 1;
+    }
+    Sheet { path: path, stamp: stamp, header: header, kinds: kinds, rows: rows, error: "" }
+}
+
+// The column names: the first row's cells, "column N" for an empty one, and
+// a number after one that repeats.
+pub fn header_of(first: [string], width: int) -> [string] {
+    var out: [string] = [];
+    var c = 0;
+    while (c < width) {
+        var name = if (c < first.len()) { first[c].trim() } else { "" };
+        if (name == "") {
+            name = "column ${c + 1}";
+        }
+        var unique = name;
+        var n = 2;
+        while (out.contains(unique)) {
+            unique = "${name} ${n}";
+            n = n + 1;
+        }
+        out.push(unique);
+        c = c + 1;
+    }
+    out
+}
+
+// What separates the cells: of , ; tab and |, the one the first line has
+// most of (outside quotes); a comma when it has none.
+pub fn delimiter_of(text: string) -> string {
+    let end = text.index_of("\n").unwrap_or(text.len());
+    let line = text.substring(0, end);
+    var best = ",";
+    var most = 0;
+    for d in [",", ";", "\t", "|"] {
+        var n = 0;
+        var quoted = false;
+        for ch in line.chars() {
+            let c = to_string(ch);
+            if (c == "\"") {
+                quoted = !quoted;
+            } else if (c == d && !quoted) {
+                n = n + 1;
+            }
+        }
+        if (n > most) {
+            most = n;
+            best = d;
+        }
+    }
+    best
+}
+
+// The rows of a CSV text (RFC 4180): cells between the delimiter, a cell in
+// quotes holding the delimiter, line breaks and "" for a quote. Blank lines
+// are left out.
+pub fn parse(text: string, delimiter: string) -> [[string]] {
+    var rows: [[string]] = [];
+    var body = text;
+    if (body.starts_with("\u{feff}")) {
+        body = body.substring(1, body.len());
+    }
+    if (!body.contains("\"")) {
+        // No quotes anywhere: lines and cells are plain splits.
+        for raw in body.split("\n") {
+            let line = if (raw.ends_with("\r")) { raw.substring(0, raw.len() - 1) } else { raw };
+            if (line != "") {
+                rows.push(line.split(delimiter));
+            }
+        }
+        return rows;
+    }
+    var row: [string] = [];
+    var cell = "";
+    var quoted = false;
+    // A quote seen inside a quoted cell: the cell's end, or half of "".
+    var pending = false;
+    var any = false;
+    for ch in body.chars() {
+        let c = to_string(ch);
+        if (quoted) {
+            if (pending) {
+                pending = false;
+                if (c == "\"") {
+                    cell = cell + "\"";
+                    continue;
+                }
+                quoted = false;
+                // Falls through: this character is outside the quotes.
+            } else if (c == "\"") {
+                pending = true;
+                continue;
+            } else {
+                cell = cell + c;
+                continue;
+            }
+        }
+        if (c == "\"" && cell == "") {
+            quoted = true;
+            any = true;
+        } else if (c == delimiter) {
+            row.push(cell);
+            cell = "";
+            any = true;
+        } else if (c == "\n") {
+            if (any || cell != "") {
+                row.push(cell);
+                rows.push(row);
+            }
+            row = [];
+            cell = "";
+            any = false;
+        } else if (c != "\r") {
+            cell = cell + c;
+        }
+    }
+    if (any || cell != "") {
+        row.push(cell);
+        rows.push(row);
+    }
+    rows
+}
+
+// Whether every value of a column that is not empty is a number (and one
+// is): of the first thousand rows.
+fn numeric(rows: [[string]], column: int) -> bool {
+    var seen = 0;
+    var i = 0;
+    while (i < rows.len() && i < 1000) {
+        let v = rows[i][column].trim();
+        if (v != "") {
+            if (parse_float(v).is_none()) {
+                return false;
+            }
+            seen = seen + 1;
+        }
+        i = i + 1;
+    }
+    seen > 0
+}
+
+// --- a page of it ---
+
+fn answer(st: State, id: json.Json, params: json.Json) -> unit {
+    let t = st.table;
+    if (t.error != "") {
+        fail(id, t.error);
+        return;
+    }
+    let conds = match (filter_of(json.get_string(params, "query").unwrap_or(""), t.header)) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            fail(id, e);
+            return;
+        },
+    };
+    var kept: [[string]] = [];
+    if (conds.len() == 0) {
+        kept = t.rows;
+    } else {
+        for row in t.rows {
+            if (holds(row, conds)) {
+                kept.push(row);
+            }
+        }
+    }
+    let sort = json.member(params, "sort").unwrap_or(json.Json.JNull);
+    let by = json.get_string(sort, "column").unwrap_or("");
+    var column = -1;
+    var c = 0;
+    while (c < t.header.len()) {
+        if (t.header[c] == by && by != "") {
+            column = c;
+        }
+        c = c + 1;
+    }
+    if (column >= 0) {
+        kept = sorted(kept, column, t.kinds[column] == "number");
+        if (json.get_bool(sort, "descending").unwrap_or(false)) {
+            kept = kept.reverse();
+        }
+    }
+    let limit = json.get_int(params, "limit").unwrap_or(200);
+    let offset = json.get_int(params, "offset").unwrap_or(0);
+    let from = if (offset > kept.len()) { kept.len() } else { offset };
+    let to = if (from + limit > kept.len()) { kept.len() } else { from + limit };
+    var columns = json.arr();
+    c = 0;
+    while (c < t.header.len()) {
+        columns = columns.item(json.obj().field("name", t.header[c]).field("type", t.kinds[c]));
+        c = c + 1;
+    }
+    var rows = json.arr();
+    for row in kept.slice(from, to) {
+        rows = rows.item(json.list(row));
+    }
+    reply(
+        id,
+        json.obj().field("columns", columns).field("rows", rows).field("total", kept.len()).render()
+    );
+}
+
+fn sorted(rows: [[string]], column: int, as_numbers: bool) -> [[string]] {
+    if (as_numbers) {
+        // An empty cell goes before every number.
+        return sort_by(rows, fn(a: [string], b: [string]) -> bool {
+            let x = parse_float(a[column].trim());
+            let y = parse_float(b[column].trim());
+            match (x) {
+                Option.Some(p) => match (y) {
+                    Option.Some(q) => p < q,
+                    Option.None => false,
+                },
+                Option.None => y.is_some(),
+            }
+        });
+    }
+    sort_by(rows, fn(a: [string], b: [string]) -> bool {
+        a[column].to_lower() < b[column].to_lower()
+    })
+}
+
+// The filter's conditions: a line each, comments and blank lines left out.
+// `column op value` when what is before the operator names a column; else
+// the line is text to find anywhere.
+pub fn filter_of(text: string, header: [string]) -> Result<[Cond], string> {
+    var out: [Cond] = [];
+    for raw in text.split("\n") {
+        let line = raw.trim();
+        if (line == "" || line.starts_with("#")) {
+            continue;
+        }
+        var made = false;
+        // The operator that comes first in the line; of two that start at
+        // the same place, the longer (>= before >).
+        var at = -1;
+        var found = "";
+        for op in OPS {
+            let i = line.index_of(op).unwrap_or(-1);
+            if (i > 0 && (at < 0 || i < at)) {
+                at = i;
+                found = op;
+            }
+        }
+        if (at > 0) {
+            let name = unquoted(line.substring(0, at).trim()).to_lower();
+            var c = 0;
+            while (c < header.len()) {
+                if (header[c].to_lower() == name && !made) {
+                    out.push(
+                        Cond {
+                            column: c,
+                            op: found,
+                            value: unquoted(line.substring(at + found.len(), line.len()).trim())
+                        }
+                    );
+                    made = true;
+                }
+                c = c + 1;
+            }
+        }
+        if (!made) {
+            out.push(Cond { column: -1, op: "~", value: line });
+        }
+    }
+    Result.Ok(out)
+}
+
+fn unquoted(text: string) -> string {
+    if (text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"")) {
+        text.substring(1, text.len() - 1)
+    } else {
+        text
+    }
+}
+
+pub fn holds(row: [string], conds: [Cond]) -> bool {
+    for cond in conds {
+        if (cond.column < 0) {
+            let wanted = cond.value.to_lower();
+            var anywhere = false;
+            for cell in row {
+                if (cell.to_lower().contains(wanted)) {
+                    anywhere = true;
+                }
+            }
+            if (!anywhere) {
+                return false;
+            }
+        } else if (!compares(row[cond.column], cond.op, cond.value)) {
+            return false;
+        }
+    }
+    true
+}
+
+// A cell against a value: as numbers when both are, else as text without
+// regard to case.
+pub fn compares(cell: string, op: string, value: string) -> bool {
+    if (op == "~") {
+        return cell.to_lower().contains(value.to_lower());
+    }
+    let x = parse_float(cell.trim());
+    let y = parse_float(value.trim());
+    if (x.is_some() && y.is_some()) {
+        let a = x.unwrap_or(0.0);
+        let b = y.unwrap_or(0.0);
+        return if (op == "=") {
+            a == b
+        } else if (op == "!=") {
+            a != b
+        } else if (op == ">") {
+            a > b
+        } else if (op == ">=") {
+            a >= b
+        } else if (op == "<") {
+            a < b
+        } else {
+            a <= b
+        };
+    }
+    let a = cell.trim().to_lower();
+    let b = value.trim().to_lower();
+    if (op == "=") {
+        a == b
+    } else if (op == "!=") {
+        a != b
+    } else if (op == ">") {
+        a > b
+    } else if (op == ">=") {
+        a >= b
+    } else if (op == "<") {
+        a < b
+    } else {
+        a <= b
+    }
+}
+
+// --- the wire ---
+
+fn note(text: string) -> unit {
+    tell("ray/showMessage", json.obj().field("message", text).render());
+}
+
+fn fail(id: json.Json, message: string) -> unit {
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": 1, \"message\": ${quoted(message)}}}"
+    );
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}

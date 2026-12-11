@@ -1,0 +1,9 @@
+# The SQLite example's service is a project of its own: it needs the db
+# package, which the editor does not.
+[package]
+name = "rayala-sqlite"
+version = "0.1.0"
+raylang = "1.27.127"
+
+[dependencies]
+db = "^0.11.0"

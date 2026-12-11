@@ -1,0 +1,43 @@
+{
+    "id": "rayala.http",
+    "name": "HTTP Client",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "Send the HTTP requests written in a .http or .rest file and read the response in a buffer: variables, secrets kept in the system keychain, JSON laid out.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": ["onCommand:http.send", "onCommand:http.forget_secret"],
+    "events": ["settings"],
+    "permissions": ["process", "network"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/http"],
+            "macos-x86_64": ["bin/macos-x86_64/http"],
+            "linux-x86_64": ["bin/linux-x86_64/http"],
+            "linux-aarch64": ["bin/linux-aarch64/http"],
+            "windows-x86_64": ["bin/windows-x86_64/http.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/http.exe"]
+        },
+        "dev": ["ray", "run", "server/http.ray"]
+    },
+    "contributes": {
+        "commands": [
+            { "id": "http.send", "title": "HTTP: Send Request at the Caret", "run": "service" },
+            { "id": "http.forget_secret", "title": "HTTP: Forget a Secret…", "run": "service" }
+        ],
+        "menus": {
+            "editor_context": [{ "command": "http.send", "files": ["*.http", "*.rest"] }]
+        },
+        "settings": {
+            "http.timeout_seconds": {
+                "type": "integer",
+                "default": 30,
+                "description": "How long a request may take before it is given up on."
+            },
+            "http.show_headers": {
+                "type": "boolean",
+                "default": true,
+                "description": "Whether the response's headers are written to the Output panel."
+            }
+        }
+    }
+}

@@ -1,0 +1,1366 @@
+// The Redis inspector's service: an extension's own program, in raylang,
+// built with `ray build --native` (make example-extension). It speaks to
+// the servers with the net package's client (net/redis).
+//
+//   the connections         added with Redis: Add Connection… (a URL, then
+//                           a name) and kept in the keychain, passwords
+//                           and all (ray/setSecret, under "connections")
+//   the panel redis.keys    the connections; under each, its keys grouped
+//                           by what stands before each ":" — a level asked
+//                           for when it is opened (SCAN … MATCH prefix*)
+//   the sheet redis.console a command written by the reader, its reply as
+//                           rows (ray/tableRows). A key clicked opens one
+//                           with the command that reads it, already run
+//   the tools               redis_keys and redis_command, for the agent:
+//                           reading commands only
+//
+// With redis.read_only (on at first) the console runs only commands that
+// read; the ones that block or take the connection over (SUBSCRIBE,
+// MONITOR, BLPOP…) are never run.
+//
+// Every question to a server is asked in a fiber, on a connection of its
+// own, opened and closed for it: a server that does not answer holds
+// nothing else up. Only the loop writes to stdout, and no fiber calls a
+// closure made in the function that spawned it (findings #584).
+
+import std/io;
+import std/json;
+import net/redis;
+
+struct State {
+    read_only: bool,
+    next_id: int,
+    waiting: Map<int, Waiting>,
+    events: Channel<Event>,
+    conns: [Cfg],
+    loaded: bool,
+    parked: [Parked],
+}
+
+struct Event {
+    input: Option<bytes>,
+    got: Option<Got>,
+}
+
+// What a fiber came back with: the answer to the editor's request `id`
+// (a result, or why not), or a line to say.
+struct Got {
+    id: json.Json,
+    ok: bool,
+    body: string,
+    say: string,
+}
+
+struct Cfg {
+    name: string,
+    host: string,
+    port: int,
+    db: int,
+    user: string,
+    password: string,
+}
+
+struct Waiting {
+    purpose: string,
+    cfg: Cfg,
+}
+
+struct Parked {
+    id: json.Json,
+    method: string,
+    params: json.Json,
+}
+
+// A reply as a table.
+struct Table {
+    columns: [string],
+    rows: [[Option<string>]],
+}
+
+const SEP: string = "\u{1}";
+
+// How many keys a level looks at, at most, and how many nodes it shows.
+const MAX_SCANNED: int = 20000;
+
+const MAX_SHOWN: int = 500;
+
+// Commands that only read.
+const READS: [string] = [
+    "GET",
+    "MGET",
+    "STRLEN",
+    "GETRANGE",
+    "SUBSTR",
+    "EXISTS",
+    "TYPE",
+    "TTL",
+    "PTTL",
+    "EXPIRETIME",
+    "KEYS",
+    "SCAN",
+    "DBSIZE",
+    "RANDOMKEY",
+    "OBJECT",
+    "MEMORY",
+    "INFO",
+    "PING",
+    "ECHO",
+    "TIME",
+    "HGET",
+    "HMGET",
+    "HGETALL",
+    "HKEYS",
+    "HVALS",
+    "HLEN",
+    "HEXISTS",
+    "HSTRLEN",
+    "HSCAN",
+    "LRANGE",
+    "LLEN",
+    "LINDEX",
+    "LPOS",
+    "SMEMBERS",
+    "SCARD",
+    "SISMEMBER",
+    "SMISMEMBER",
+    "SRANDMEMBER",
+    "SSCAN",
+    "SINTER",
+    "SUNION",
+    "SDIFF",
+    "ZRANGE",
+    "ZREVRANGE",
+    "ZRANGEBYSCORE",
+    "ZREVRANGEBYSCORE",
+    "ZRANGEBYLEX",
+    "ZCARD",
+    "ZCOUNT",
+    "ZSCORE",
+    "ZMSCORE",
+    "ZRANK",
+    "ZREVRANK",
+    "ZSCAN",
+    "XRANGE",
+    "XREVRANGE",
+    "XLEN",
+    "XINFO",
+    "PFCOUNT",
+    "BITCOUNT",
+    "GETBIT",
+    "GEOPOS",
+    "GEODIST",
+    "COMMAND",
+    "LOLWUT"
+];
+
+// Commands that never come back, or change what the connection is.
+const NEVER: [string] = [
+    "SUBSCRIBE",
+    "PSUBSCRIBE",
+    "SSUBSCRIBE",
+    "MONITOR",
+    "SYNC",
+    "PSYNC",
+    "BLPOP",
+    "BRPOP",
+    "BLMOVE",
+    "BRPOPLPUSH",
+    "BZPOPMIN",
+    "BZPOPMAX",
+    "BLMPOP",
+    "BZMPOP",
+    "WAIT",
+    "QUIT",
+    "RESET",
+    "SHUTDOWN",
+    "MULTI",
+    "EXEC",
+    "WATCH",
+    "HELLO",
+    "CLIENT"
+];
+
+fn no_cfg() -> Cfg {
+    Cfg { name: "", host: "", port: 0, db: 0, user: "", password: "" }
+}
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        read_only: true,
+        next_id: 1,
+        waiting: Map.new(),
+        events: Channel.new(),
+        conns: [],
+        loaded: false,
+        parked: []
+    };
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(events, Event { input: chunk, got: Option.None });
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 1000);
+        var draining = true;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    match (ev.got) {
+                        Option.Some(got) => came_back(got),
+                        Option.None => match (ev.input) {
+                            Option.Some(chunk) => {
+                                buf = buf + chunk;
+                            },
+                            Option.None => {
+                                running = false;
+                            },
+                        },
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+fn came_back(got: Got) -> unit {
+    if (got.say != "") {
+        note(got.say);
+    }
+    if (json.is_null(got.id)) {
+        return;
+    }
+    if (got.ok) {
+        reply(got.id, got.body);
+    } else {
+        fail(got.id, got.body);
+    }
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (st.waiting.get(asked)) {
+            Option.Some(w) => {
+                st.waiting.remove(asked);
+                let failed = json.member(msg, "error").is_some();
+                answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull), failed);
+            },
+            Option.None => { },
+        }
+        return;
+    }
+    if (method == "initialize") {
+        st.read_only = json.get_bool(json.member(params, "settings").unwrap_or(json.Json.JNull), "redis.read_only")
+            .unwrap_or(true);
+        reply(id, "{\"capabilities\": {}}");
+        // The connections are in the keychain: asked for at once.
+        ask(
+            st,
+            "ray/getSecret",
+            json.obj().field("name", "connections").render(),
+            Waiting { purpose: "list", cfg: no_cfg() }
+        );
+    } else if (method == "ray/didChangeSettings") {
+        st.read_only = json.get_bool(json.member(params, "settings").unwrap_or(json.Json.JNull), "redis.read_only")
+            .unwrap_or(true);
+    } else if (method == "ray/activate" || method == "initialized" || method == "ray/cancelProgress") {
+        // Nothing until something is asked.
+    } else if (method == "shutdown") {
+        reply(id, "null");
+    } else if (method == "ray/runCommand"
+        || method == "ray/treeChildren"
+        || method == "ray/tableRows"
+        || method == "ray/callTool") {
+        if (st.loaded) {
+            serve(st, id, method, params);
+        } else {
+            st.parked.push(Parked { id: id, method: method, params: params });
+        }
+    } else if (!json.is_null(id)) {
+        fail(id, "not supported: ${method}");
+    }
+}
+
+fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
+    if (method == "ray/treeChildren") {
+        tree_asked(st, id, json.get_string(params, "node").unwrap_or(""));
+    } else if (method == "ray/tableRows") {
+        rows_asked(st, id, params);
+    } else if (method == "ray/callTool") {
+        tool_asked(st, id, params);
+    } else {
+        reply(id, "null");
+        ran(
+            st,
+            json.get_string(params, "command").unwrap_or(""),
+            json.get_string(json.member(params, "context").unwrap_or(json.Json.JNull), "node")
+                .unwrap_or("")
+        );
+    }
+}
+
+// --- the connections ---
+
+fn cfg_named(st: State, name: string) -> Option<Cfg> {
+    for c in st.conns {
+        if (c.name == name) {
+            return Option.Some(c);
+        }
+    }
+    Option.None
+}
+
+fn save_list(st: State) -> unit {
+    var items = json.arr();
+    for c in st.conns {
+        items = items.item(json.obj()
+            .field("name", c.name)
+            .field("host", c.host)
+            .field("port", c.port)
+            .field("db", c.db)
+            .field("user", c.user)
+            .field("password", c.password));
+    }
+    ask(
+        st,
+        "ray/setSecret",
+        json.obj().field("name", "connections").field("value", json.render_arr(items)).render(),
+        Waiting { purpose: "saved", cfg: no_cfg() }
+    );
+}
+
+// redis://[user[:password]@]host[:port][/db], as redis-cli -u takes it; a
+// password alone is written redis://:password@host.
+pub fn parse_url(url: string) -> Result<Cfg, string> {
+    let text = url.trim();
+    if (text.starts_with("rediss://")) {
+        return Result.Err("connections over TLS (rediss://) are not supported yet");
+    }
+    if (!text.starts_with("redis://")) {
+        return Result.Err("a URL was expected: redis://[user:password@]host[:port][/db]");
+    }
+    var rest = text.substring("redis://".len(), text.len());
+    var user = "";
+    var password = "";
+    match (rest.last_index_of("@")) {
+        Option.Some(at) => {
+            let who = rest.substring(0, at);
+            rest = rest.substring(at + 1, rest.len());
+            match (who.index_of(":")) {
+                Option.Some(colon) => {
+                    user = decoded(who.substring(0, colon));
+                    password = decoded(who.substring(colon + 1, who.len()));
+                },
+                Option.None => {
+                    // redis-cli reads a lone word as the password.
+                    password = decoded(who);
+                },
+            }
+        },
+        Option.None => { },
+    }
+    var db = 0;
+    match (rest.index_of("/")) {
+        Option.Some(slash) => {
+            let said = rest.substring(slash + 1, rest.len());
+            rest = rest.substring(0, slash);
+            if (said != "") {
+                db = match (parse_int(said)) {
+                    Option.Some(n) => n,
+                    Option.None => {
+                        return Result.Err("the database is a number: /0, /1…");
+                    },
+                };
+            }
+        },
+        Option.None => { },
+    }
+    var host = rest;
+    var port = 6379;
+    match (rest.last_index_of(":")) {
+        Option.Some(colon) => {
+            host = rest.substring(0, colon);
+            port = match (parse_int(rest.substring(colon + 1, rest.len()))) {
+                Option.Some(n) => n,
+                Option.None => {
+                    return Result.Err("the port is a number");
+                },
+            };
+        },
+        Option.None => { },
+    }
+    if (host == "") {
+        return Result.Err("the URL names no host");
+    }
+    Result.Ok(Cfg { name: "", host: host, port: port, db: db, user: user, password: password })
+}
+
+// %41 as A: what a password with an @ or a : in it needs.
+pub fn decoded(text: string) -> string {
+    if (!text.contains("%")) {
+        return text;
+    }
+    let b = text.to_bytes();
+    var out: [int] = [];
+    var i = 0;
+    while (i < b.len()) {
+        if (b[i] == 37 && i + 2 < b.len() + 0 && hex_of(b[i + 1]) >= 0 && hex_of(b[i + 2]) >= 0) {
+            out.push(hex_of(b[i + 1]) * 16 + hex_of(b[i + 2]));
+            i = i + 3;
+        } else {
+            out.push(b[i]);
+            i = i + 1;
+        }
+    }
+    from_utf8(bytes_of(out)).unwrap_or(text)
+}
+
+fn hex_of(c: int) -> int {
+    if (c >= 48 && c <= 57) {
+        return c - 48;
+    }
+    if (c >= 97 && c <= 102) {
+        return c - 87;
+    }
+    if (c >= 65 && c <= 70) {
+        return c - 55;
+    }
+    -1
+}
+
+fn where_of(c: Cfg) -> string {
+    "${c.host}:${c.port}/${c.db}"
+}
+
+fn ran(st: State, command: string, node: string) -> unit {
+    let parts = node.split(SEP);
+    if (command == "redis.add_connection") {
+        ask(
+            st,
+            "ray/input",
+            json.obj()
+                .field("title", "Add a Redis connection")
+                .field("prompt", "redis://[user:password@]host[:port][/db]")
+                .field("password", true)
+                .render(),
+            Waiting { purpose: "url", cfg: no_cfg() }
+        );
+    } else if (command == "redis.refresh") {
+        tell("ray/refreshPanel", json.obj().field("panel", "redis.keys").render());
+    } else if (command == "redis.open" && parts.len() >= 4 && parts[0] == "key") {
+        // "key" SEP connection SEP type SEP the key
+        open_console(st, parts[1], reading_command(parts[2], parts[3]), parts[3]);
+    } else if (command == "redis.console" || command == "redis.remove_connection") {
+        if (parts.len() >= 2 && (parts[0] == "conn" || parts[0] == "console")) {
+            chosen(st, command, parts[1]);
+        } else if (st.conns.len() == 1) {
+            chosen(st, command, st.conns[0].name);
+        } else if (st.conns.len() == 0) {
+            note("Redis: there are no connections (Redis: Add Connection…)");
+        } else {
+            var items = json.arr();
+            for c in st.conns {
+                items = items.item(json.obj().field("label", c.name).field("detail", where_of(c)));
+            }
+            ask(
+                st,
+                "ray/quickPick",
+                json.obj().field("title", "Connection").field("items", items).render(),
+                Waiting {
+                    purpose: if (command == "redis.console") { "pick-console" } else { "pick-remove" },
+                    cfg: no_cfg()
+                }
+            );
+        }
+    }
+}
+
+fn chosen(st: State, command: string, name: string) -> unit {
+    if (command == "redis.console") {
+        open_console(st, name, "INFO keyspace", "${name} · console");
+        return;
+    }
+    var kept: [Cfg] = [];
+    for c in st.conns {
+        if (c.name != name) {
+            kept.push(c);
+        }
+    }
+    st.conns = kept;
+    save_list(st);
+    note("Redis: ${name} is no longer among the connections");
+    tell("ray/refreshPanel", json.obj().field("panel", "redis.keys").render());
+}
+
+fn open_console(st: State, name: string, text: string, title: string) -> unit {
+    ask(
+        st,
+        "ray/openSheet",
+        json.obj()
+            .field("sheet", "redis.console")
+            .field("title", title)
+            .field("text", "${text}\n")
+            .field("context", name)
+            .field("run", true)
+            .render(),
+        Waiting { purpose: "opened", cfg: no_cfg() }
+    );
+}
+
+// The command that reads a key of a type, whole.
+pub fn reading_command(kind: string, key: string) -> string {
+    let k = as_word(key);
+    if (kind == "hash") {
+        return "HGETALL ${k}";
+    }
+    if (kind == "list") {
+        return "LRANGE ${k} 0 -1";
+    }
+    if (kind == "set") {
+        return "SMEMBERS ${k}";
+    }
+    if (kind == "zset") {
+        return "ZRANGE ${k} 0 -1 WITHSCORES";
+    }
+    if (kind == "stream") {
+        return "XRANGE ${k} - +";
+    }
+    if (kind == "string") {
+        return "GET ${k}";
+    }
+    "TYPE ${k}"
+}
+
+// A word as it is written in a command: in quotes when it has a space, a
+// quote or nothing in it.
+pub fn as_word(word: string) -> string {
+    if (word != ""
+        && !word.contains(" ")
+        && !word.contains("\"")
+        && !word.contains("'")
+        && !word.contains("\\")) {
+        return word;
+    }
+    "\"${word.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
+    if (w.purpose == "list") {
+        if (!failed) {
+            let value = match (result) {
+                json.Json.JStr(s) => s,
+                _ => json.get_string(result, "value").unwrap_or(""),
+            };
+            for j in json.as_array(json.parse(value).unwrap_or(json.Json.JNull)).unwrap_or([]) {
+                st.conns.push(
+                    Cfg {
+                        name: json.get_string(j, "name").unwrap_or(""),
+                        host: json.get_string(j, "host").unwrap_or(""),
+                        port: json.get_int(j, "port").unwrap_or(6379),
+                        db: json.get_int(j, "db").unwrap_or(0),
+                        user: json.get_string(j, "user").unwrap_or(""),
+                        password: json.get_string(j, "password").unwrap_or("")
+                    }
+                );
+            }
+        }
+        st.loaded = true;
+        let parked = st.parked;
+        st.parked = [];
+        for p in parked {
+            serve(st, p.id, p.method, p.params);
+        }
+    } else if (w.purpose == "url") {
+        let url = match (result) {
+            json.Json.JStr(s) => s,
+            _ => "",
+        };
+        if (failed || url.trim() == "") {
+            return;
+        }
+        match (parse_url(url)) {
+            Result.Ok(c) => ask(
+                st,
+                "ray/input",
+                json.obj()
+                    .field("title", "A name for ${where_of(c)}")
+                    .field("value", if (c.db == 0) { c.host } else { "${c.host}/${c.db}" })
+                    .render(),
+                Waiting { purpose: "name", cfg: c }
+            ),
+            Result.Err(e) => note("Redis: ${e}"),
+        }
+    } else if (w.purpose == "name") {
+        let said = match (result) {
+            json.Json.JStr(s) => s.trim().replace(SEP, ""),
+            _ => "",
+        };
+        if (failed || said == "") {
+            return;
+        }
+        if (cfg_named(st, said).is_some()) {
+            note("Redis: there is a connection named ${said} already");
+            return;
+        }
+        let c = w.cfg;
+        c.name = said;
+        st.conns.push(c);
+        save_list(st);
+        tell("ray/refreshPanel", json.obj().field("panel", "redis.keys").render());
+        // Tried at once, so that a wrong password is said now.
+        let events = st.events;
+        let _f = spawn(fn() -> unit {
+            send(events, Event { input: Option.None, got: Option.Some(tried(c)) });
+        });
+    } else if (w.purpose == "pick-console" || w.purpose == "pick-remove") {
+        let name = json.get_string(result, "label").unwrap_or("");
+        if (!failed && name != "") {
+            chosen(
+                st,
+                if (w.purpose == "pick-console") {
+                    "redis.console"
+                } else {
+                    "redis.remove_connection"
+                },
+                name
+            );
+        }
+    }
+}
+
+// --- asking a server ---
+
+fn open(c: Cfg) -> Result<redis.Conn, string> {
+    let conn = match (redis.connect(c.host, c.port)) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            return Result.Err("${c.host}:${c.port} could not be reached: ${e}");
+        },
+    };
+    if (c.password != "") {
+        let auth = if (c.user == "") { ["AUTH", c.password] } else { ["AUTH", c.user, c.password] };
+        match (said_by(conn, auth)) {
+            Result.Ok(_r) => { },
+            Result.Err(e) => {
+                redis.close_conn(conn);
+                return Result.Err("${c.host}:${c.port} did not let in: ${e}");
+            },
+        }
+    }
+    if (c.db != 0) {
+        match (said_by(conn, ["SELECT", "${c.db}"])) {
+            Result.Ok(_r) => { },
+            Result.Err(e) => {
+                redis.close_conn(conn);
+                return Result.Err("database ${c.db}: ${e}");
+            },
+        }
+    }
+    Result.Ok(conn)
+}
+
+// A command's reply; an error of the server's is an Err too.
+fn said_by(conn: redis.Conn, args: [string]) -> Result<redis.Reply, string> {
+    match (redis.command(conn, args)) {
+        Result.Ok(r) => match (r) {
+            redis.Reply.Err(e) => Result.Err(e),
+            _ => Result.Ok(r),
+        },
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn tried(c: Cfg) -> Got {
+    let line = match (open(c)) {
+        Result.Ok(conn) => {
+            let pong = said_by(conn, ["PING"]);
+            redis.close_conn(conn);
+            match (pong) {
+                Result.Ok(_r) => "Redis: ${c.name} answers (${where_of(c)})",
+                Result.Err(e) => "Redis: ${c.name} was added, but: ${e}",
+            }
+        },
+        Result.Err(e) => "Redis: ${c.name} was added, but ${e}",
+    };
+    Got { id: json.Json.JNull, ok: true, body: "", say: line }
+}
+
+// --- the tree ---
+
+fn tree_asked(st: State, id: json.Json, node: string) -> unit {
+    if (node == "") {
+        var nodes = json.arr();
+        for c in st.conns {
+            nodes = nodes.item(json.obj()
+                .field("id", "conn${SEP}${c.name}")
+                .field("label", c.name)
+                .field("detail", where_of(c))
+                .field("expandable", true));
+        }
+        nodes = nodes.item(json.obj()
+            .field("id", "add")
+            .field("label", if (st.conns.len() == 0) { "Add a connection…" } else { "Add another…" })
+            .field("command", "redis.add_connection"));
+        reply(id, json.obj().field("nodes", nodes).render());
+        return;
+    }
+    // "conn" SEP name, or "dir" SEP name SEP prefix.
+    let parts = node.split(SEP);
+    let c = match (cfg_named(st, if (parts.len() >= 2) { parts[1] } else { "" })) {
+        Option.Some(v) => v,
+        Option.None => {
+            reply(id, "{\"nodes\": []}");
+            return;
+        },
+    };
+    let prefix = if (parts[0] == "dir" && parts.len() >= 3) { parts[2] } else { "" };
+    let top = parts[0] == "conn";
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        send(events, Event { input: Option.None, got: Option.Some(level(id, c, prefix, top)) });
+    });
+}
+
+// The keys that start with `prefix`, a level of them: what stands before
+// the next ":" is a group, the rest are keys, each with its type.
+fn level(id: json.Json, c: Cfg, prefix: string, top: bool) -> Got {
+    let conn = match (open(c)) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            return Got { id: id, ok: false, body: e, say: "" };
+        },
+    };
+    var groups: [string] = [];
+    var counts: Map<string, int> = Map.new();
+    var keys: [string] = [];
+    var cursor = "0";
+    var scanned = 0;
+    var capped = false;
+    var going = true;
+    while (going) {
+        let page = match (said_by(conn, ["SCAN", cursor, "MATCH", "${glob_of(prefix)}*", "COUNT", "1000"])) {
+            Result.Ok(r) => r,
+            Result.Err(e) => {
+                redis.close_conn(conn);
+                return Got { id: id, ok: false, body: e, say: "" };
+            },
+        };
+        let two = match (page) {
+            redis.Reply.Arr(xs) => xs,
+            _ => [],
+        };
+        if (two.len() != 2) {
+            going = false;
+            continue;
+        }
+        cursor = redis.reply_str(two[0]);
+        let found = match (two[1]) {
+            redis.Reply.Arr(xs) => xs,
+            _ => [],
+        };
+        for item in found {
+            let key = redis.reply_str(item);
+            scanned = scanned + 1;
+            if (!key.starts_with(prefix)) {
+                continue;
+            }
+            let rest = key.substring(prefix.len(), key.len());
+            match (rest.index_of(":")) {
+                Option.Some(colon) => {
+                    let group = rest.substring(0, colon + 1);
+                    match (counts.get(group)) {
+                        Option.Some(n) => counts.insert(group, n + 1),
+                        Option.None => {
+                            groups.push(group);
+                            counts.insert(group, 1);
+                        },
+                    }
+                },
+                Option.None => keys.push(key),
+            }
+        }
+        if (cursor == "0") {
+            going = false;
+        } else if (scanned >= MAX_SCANNED) {
+            going = false;
+            capped = true;
+        }
+    }
+    var nodes = json.arr();
+    if (top) {
+        nodes = nodes.item(json.obj()
+            .field("id", "console${SEP}${c.name}")
+            .field("label", "Console…")
+            .field("detail", "write a command")
+            .field("command", "redis.console"));
+    }
+    var shown = 0;
+    for group in groups.sort() {
+        if (shown < MAX_SHOWN) {
+            let many = counts.get(group).unwrap_or(0);
+            nodes = nodes.item(json.obj()
+                .field("id", "dir${SEP}${c.name}${SEP}${prefix}${group}")
+                .field("label", group)
+                .field("detail", "${many}${if (capped) { "+" } else { "" }}")
+                .field("expandable", true));
+            shown = shown + 1;
+        }
+    }
+    for key in keys.sort() {
+        if (shown < MAX_SHOWN) {
+            let kind = match (said_by(conn, ["TYPE", key])) {
+                Result.Ok(r) => redis.reply_str(r),
+                Result.Err(_e) => "",
+            };
+            nodes = nodes.item(json.obj()
+                .field("id", "key${SEP}${c.name}${SEP}${kind}${SEP}${key}")
+                .field("label", key.substring(prefix.len(), key.len()))
+                .field("detail", kind)
+                .field("command", "redis.open"));
+            shown = shown + 1;
+        }
+    }
+    redis.close_conn(conn);
+    let left = groups.len() + keys.len() - shown;
+    if (left > 0) {
+        nodes = nodes.item(json.obj()
+            .field("id", "more${SEP}${c.name}${SEP}${prefix}")
+            .field("label", "… ${left} more: ask the console (SCAN 0 MATCH ${prefix}*)"));
+    }
+    if (capped) {
+        nodes = nodes.item(json.obj()
+            .field("id", "capped${SEP}${c.name}${SEP}${prefix}")
+            .field("label", "Only the first ${MAX_SCANNED} keys were looked at"));
+    }
+    if (groups.len() + keys.len() == 0) {
+        nodes = nodes.item(json.obj()
+            .field("id", "none${SEP}${c.name}${SEP}${prefix}")
+            .field("label", if (prefix == "") { "No keys" } else { "No keys here any more" }));
+    }
+    Got { id: id, ok: true, body: json.obj().field("nodes", nodes).render(), say: "" }
+}
+
+// A prefix as a MATCH pattern that means just it: its * ? [ ] \ escaped.
+pub fn glob_of(prefix: string) -> string {
+    prefix
+        .replace("\\", "\\\\")
+        .replace("*", "\\*")
+        .replace("?", "\\?")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+}
+
+// --- commands ---
+
+// A command as its words: split at spaces, "…" and '…' kept whole (\" and
+// \\ inside the double ones). The first line that is not empty or a
+// comment (#) is the command.
+pub fn words_of(text: string) -> Result<[string], string> {
+    var line = "";
+    for l in text.split("\n") {
+        if (line == "" && l.trim() != "" && !l.trim().starts_with("#")) {
+            line = l.trim();
+        }
+    }
+    var out: [string] = [];
+    var word = "";
+    var open_word = false;
+    var quote = "";
+    var escaped = false;
+    for ch in line.chars() {
+        let c = to_string(ch);
+        if (escaped) {
+            word = word + if (c == "n") { "\n" } else if (c == "t") { "\t" } else { c };
+            escaped = false;
+        } else if (quote != "") {
+            if (c == "\\" && quote == "\"") {
+                escaped = true;
+            } else if (c == quote) {
+                quote = "";
+            } else {
+                word = word + c;
+            }
+        } else if (c == "\"" || c == "'") {
+            quote = c;
+            open_word = true;
+        } else if (c == " " || c == "\t") {
+            if (open_word) {
+                out.push(word);
+            }
+            word = "";
+            open_word = false;
+        } else {
+            word = word + c;
+            open_word = true;
+        }
+    }
+    if (quote != "") {
+        return Result.Err("a quote is never closed");
+    }
+    if (open_word) {
+        out.push(word);
+    }
+    if (out.len() == 0) {
+        return Result.Err("write a command: GET key, HGETALL key, SCAN 0 MATCH user:*…");
+    }
+    Result.Ok(out)
+}
+
+// Why a command is not run; "" when it is.
+pub fn refused(words: [string], read_only: bool) -> string {
+    let verb = words[0].to_upper();
+    if (NEVER.contains(verb)) {
+        return "${verb} is not run here: it waits, or takes the connection over";
+    }
+    if (read_only && !READS.contains(verb)) {
+        return "${verb} is not run: only commands that read are (the setting redis.read_only)";
+    }
+    if (read_only
+        && (verb == "OBJECT" || verb == "MEMORY" || verb == "XINFO" || verb == "COMMAND")) {
+        // Their sub-commands that read are the ones let through.
+        let sub = if (words.len() > 1) { words[1].to_upper() } else { "" };
+        if (![
+            "ENCODING",
+            "FREQ",
+            "IDLETIME",
+            "REFCOUNT",
+            "USAGE",
+            "STREAM",
+            "GROUPS",
+            "CONSUMERS",
+            "COUNT",
+            "DOCS",
+            "INFO",
+            "LIST",
+            "HELP",
+            ""
+        ].contains(
+            sub
+        )) {
+            return "${verb} ${sub} is not run: only commands that read are (the setting redis.read_only)";
+        }
+    }
+    ""
+}
+
+fn rows_asked(st: State, id: json.Json, params: json.Json) -> unit {
+    let name = json.get_string(params, "context").unwrap_or("");
+    let c = match (cfg_named(st, name)) {
+        Option.Some(v) => v,
+        Option.None => {
+            fail(id, "there is no connection named ${name} any more");
+            return;
+        },
+    };
+    let words = match (words_of(json.get_string(params, "query").unwrap_or(""))) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            fail(id, e);
+            return;
+        },
+    };
+    let why = refused(words, st.read_only);
+    if (why != "") {
+        fail(id, why);
+        return;
+    }
+    let sort = json.member(params, "sort").unwrap_or(json.Json.JNull);
+    let by = json.get_string(sort, "column").unwrap_or("");
+    let down = json.get_bool(sort, "descending").unwrap_or(false);
+    let offset = json.get_int(params, "offset").unwrap_or(0);
+    let limit = json.get_int(params, "limit").unwrap_or(200);
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        send(
+            events,
+            Event {
+                input: Option.None,
+                got: Option.Some(page_of(id, c, words, by, down, offset, limit))
+            }
+        );
+    });
+}
+
+fn asked(c: Cfg, words: [string]) -> Result<Table, string> {
+    let conn = match (open(c)) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            return Result.Err(e);
+        },
+    };
+    let said = said_by(conn, words);
+    redis.close_conn(conn);
+    match (said) {
+        Result.Ok(r) => Result.Ok(table_of(words, r)),
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+fn page_of(
+    id: json.Json,
+    c: Cfg,
+    words: [string],
+    by: string,
+    down: bool,
+    offset: int,
+    limit: int
+) -> Got {
+    let t = match (asked(c, words)) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            return Got { id: id, ok: false, body: e, say: "" };
+        },
+    };
+    var rows = t.rows;
+    var column = -1;
+    var i = 0;
+    while (i < t.columns.len()) {
+        if (t.columns[i] == by && by != "") {
+            column = i;
+        }
+        i = i + 1;
+    }
+    if (column >= 0) {
+        rows = sorted(rows, column);
+        if (down) {
+            rows = rows.reverse();
+        }
+    }
+    let from = if (offset > rows.len()) { rows.len() } else { offset };
+    let to = if (from + limit > rows.len()) { rows.len() } else { from + limit };
+    var columns = json.arr();
+    for name in t.columns {
+        columns = columns.item(name);
+    }
+    var out = json.arr();
+    for row in rows.slice(from, to) {
+        var cells = json.arr();
+        for cell in row {
+            cells = match (cell) {
+                Option.Some(text) => cells.item(text),
+                Option.None => cells.item(json.Json.JNull),
+            };
+        }
+        out = out.item(cells);
+    }
+    Got {
+        id: id,
+        ok: true,
+        body: json.obj().field("columns", columns).field("rows", out).field("total", rows.len()).render(),
+        say: ""
+    }
+}
+
+// By a column: as numbers when every value of it is one.
+fn sorted(rows: [[Option<string>]], column: int) -> [[Option<string>]] {
+    var numbers = true;
+    for row in rows {
+        if (parse_float(row[column].unwrap_or("")).is_none()) {
+            numbers = false;
+        }
+    }
+    if (numbers) {
+        return sort_by(rows, fn(a: [Option<string>], b: [Option<string>]) -> bool {
+            parse_float(a[column].unwrap_or("0")).unwrap_or(
+                0.0
+            ) < parse_float(b[column].unwrap_or("0")).unwrap_or(0.0)
+        });
+    }
+    sort_by(rows, fn(a: [Option<string>], b: [Option<string>]) -> bool {
+        a[column].unwrap_or("") < b[column].unwrap_or("")
+    })
+}
+
+// A reply as rows: pairs for what answers in pairs (HGETALL, CONFIG GET,
+// ZRANGE … WITHSCORES), a property a row for INFO, the keys for a SCAN,
+// one numbered row an item for any other list, and one cell for the rest.
+pub fn table_of(words: [string], r: redis.Reply) -> Table {
+    let verb = words[0].to_upper();
+    var upper: [string] = [];
+    for w in words {
+        upper.push(w.to_upper());
+    }
+    match (r) {
+        redis.Reply.Arr(items) => {
+            let scores = upper.contains("WITHSCORES");
+            let pairs = verb == "HGETALL"
+                || scores
+                || (verb == "CONFIG" && upper.len() > 1 && upper[1] == "GET");
+            if (pairs && items.len() % 2 == 0 && flat(items)) {
+                var rows: [[Option<string>]] = [];
+                var i = 0;
+                while (i < items.len()) {
+                    rows.push([cell_of(items[i]), cell_of(items[i + 1])]);
+                    i = i + 2;
+                }
+                let names = if (scores) { ["member", "score"] } else { ["field", "value"] };
+                return Table { columns: names, rows: rows };
+            }
+            // SCAN and its kin: the cursor to go on from, then the items.
+            if (verb.ends_with("SCAN") && items.len() == 2) {
+                match (items[1]) {
+                    redis.Reply.Arr(found) => {
+                        var rows: [[Option<string>]] = [];
+                        for item in found {
+                            rows.push([cell_of(item)]);
+                        }
+                        return Table {
+                            columns: ["item (next cursor: ${redis.reply_str(items[0])})"],
+                            rows: rows
+                        };
+                    },
+                    _ => { },
+                }
+            }
+            var rows: [[Option<string>]] = [];
+            var n = 0;
+            for item in items {
+                rows.push([Option.Some("${n}"), cell_of(item)]);
+                n = n + 1;
+            }
+            Table { columns: ["#", "value"], rows: rows }
+        },
+        redis.Reply.Str(text) => {
+            if (verb == "INFO") {
+                var rows: [[Option<string>]] = [];
+                for line in text.replace("\r", "").split("\n") {
+                    match (line.index_of(":")) {
+                        Option.Some(colon) => {
+                            if (!line.starts_with("#")) {
+                                rows.push(
+                                    [
+                                        Option.Some(line.substring(0, colon)),
+                                        Option.Some(line.substring(colon + 1, line.len()))
+                                    ]
+                                );
+                            }
+                        },
+                        Option.None => { },
+                    }
+                }
+                return Table { columns: ["property", "value"], rows: rows };
+            }
+            Table { columns: ["value"], rows: [[Option.Some(text)]] }
+        },
+        _ => Table { columns: ["value"], rows: [[cell_of(r)]] },
+    }
+}
+
+fn flat(items: [redis.Reply]) -> bool {
+    for item in items {
+        match (item) {
+            redis.Reply.Arr(_xs) => {
+                return false;
+            },
+            _ => { },
+        }
+    }
+    true
+}
+
+fn cell_of(r: redis.Reply) -> Option<string> {
+    match (r) {
+        redis.Reply.Nil => Option.None,
+        _ => Option.Some(shown(r)),
+    }
+}
+
+// A reply on one line: a list in brackets, as redis-cli numbers it.
+fn shown(r: redis.Reply) -> string {
+    match (r) {
+        redis.Reply.Str(s) => s,
+        redis.Reply.Int(n) => "${n}",
+        redis.Reply.Nil => "(nil)",
+        redis.Reply.Err(e) => "(error) ${e}",
+        redis.Reply.Arr(items) => {
+            var parts: [string] = [];
+            for item in items {
+                parts.push(shown(item));
+            }
+            "[${parts.join(", ")}]"
+        },
+    }
+}
+
+// --- the agent's tools ---
+
+fn tool_asked(st: State, id: json.Json, params: json.Json) -> unit {
+    let tool = json.get_string(params, "name").unwrap_or("");
+    let arguments = json.member(params, "arguments").unwrap_or(json.Json.JNull);
+    let wanted = json.get_string(arguments, "connection").unwrap_or("");
+    let found = if (wanted == "" && st.conns.len() == 1) {
+        Option.Some(st.conns[0])
+    } else {
+        cfg_named(st, wanted)
+    };
+    let c = match (found) {
+        Option.Some(v) => v,
+        Option.None => {
+            var names: [string] = [];
+            for k in st.conns {
+                names.push(k.name);
+            }
+            reply(
+                id,
+                text_result(
+                    if (names.len() == 0) {
+                        "The reader has added no Redis connection (Redis: Add Connection…)."
+                    } else {
+                        "There is no connection ${quoted(wanted)}. The connections are: ${names.join(", ")}."
+                    }
+                )
+            );
+            return;
+        },
+    };
+    let words = if (tool == "redis_keys") {
+        let pattern = json.get_string(arguments, "pattern").unwrap_or("*");
+        Result.Ok(
+            ["SCAN", "0", "MATCH", if (pattern == "") { "*" } else { pattern }, "COUNT", "1000"]
+        )
+    } else {
+        words_of(json.get_string(arguments, "command").unwrap_or(""))
+    };
+    let run = match (words) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            reply(id, text_result(e));
+            return;
+        },
+    };
+    // The agent only reads, whatever the reader's setting.
+    let why = refused(run, true);
+    if (why != "") {
+        reply(id, text_result(why));
+        return;
+    }
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        send(events, Event { input: Option.None, got: Option.Some(told(id, c, run)) });
+    });
+}
+
+fn told(id: json.Json, c: Cfg, words: [string]) -> Got {
+    let text = match (asked(c, words)) {
+        Result.Ok(t) => {
+            var lines: [string] = [t.columns.join("\t")];
+            for row in t.rows {
+                if (lines.len() <= 500) {
+                    var cells: [string] = [];
+                    for cell in row {
+                        cells.push(cell.unwrap_or("(nil)"));
+                    }
+                    lines.push(cells.join("\t"));
+                }
+            }
+            if (t.rows.len() > 500) {
+                lines.push("(${t.rows.len() - 500} more rows)");
+            }
+            lines.join("\n")
+        },
+        Result.Err(e) => e,
+    };
+    Got { id: id, ok: true, body: text_result(text), say: "" }
+}
+
+fn text_result(text: string) -> string {
+    json.obj()
+        .field("content", json.arr().item(json.obj().field("type", "text").field("text", text)))
+        .render()
+}
+
+// --- the wire ---
+
+fn ask(st: State, method: string, params: string, w: Waiting) -> unit {
+    let id = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(id, w);
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": ${quoted(method)}, \"params\": ${params}}"
+    );
+}
+
+fn note(text: string) -> unit {
+    tell("ray/showMessage", json.obj().field("message", text).render());
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn fail(id: json.Json, why: string) -> unit {
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32001, \"message\": ${quoted(why)}}}"
+    );
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}

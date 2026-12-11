@@ -1,0 +1,6 @@
+# The explorer's service is a project of its own, so that building it never
+# picks up the project around it. It needs nothing but std.
+[package]
+name = "rayala-jsontree"
+version = "0.1.0"
+raylang = "1.27.132"

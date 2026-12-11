@@ -1,0 +1,9 @@
+# The preview's service is a project of its own: it needs the net package
+# (an HTTPS client, for the engines it downloads), which the editor does not.
+[package]
+name = "rayala-mdpreview"
+version = "0.1.0"
+raylang = "1.27.132"
+
+[dependencies]
+net = "^0.18.2"

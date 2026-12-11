@@ -1,0 +1,242 @@
+# Builds one of the extensions for every platform ray-sublime runs on, zips
+# it the way the editor and the extension index take it and, on a tag, makes
+# the zips a release of this repository: what an entry of the extension index
+# (ray-language/ray-sublime-extensions) points at.
+#
+# Each build job compiles the extension's raylang programs (server/*.ray, with
+# `ray build --native`) on one platform and keeps them as bin/<os>-<arch>/,
+# the key extension.json names them by. The pack job zips the folder with
+# tools/pack_extension.sh: one zip per platform, <id>-<version>-<os>-<arch>.zip,
+# or a single <id>-<version>.zip, the index's "any", for one with no programs.
+#
+#     git tag rayala.sql-0.1.0 && git push origin rayala.sql-0.1.0
+#         builds rayala.sql and releases it as rayala.sql-0.1.0 (the tag
+#         must be the id and the version extension.json says)
+#     gh workflow run build.yml -f extension=rayala.sql
+#         builds it and keeps the zips as the run's artifacts, no release
+
+name: build
+
+on:
+  push:
+    tags: ["rayala.*-[0-9]*"]
+  workflow_dispatch:
+    inputs:
+      extension:
+        description: "The extension to build: one of this repository's folders"
+        required: true
+        default: "rayala.sql"
+      ray:
+        description: "The raylang release to build with (a tag such as v1.27.132; empty for the latest)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  # Which extension: the run's input, or the tag's id (all of it but what
+  # follows the last dash, the version).
+  which:
+    runs-on: ubuntu-24.04
+    outputs:
+      ext: ${{ steps.it.outputs.ext }}
+    steps:
+      - id: it
+        env:
+          INPUT: ${{ inputs.extension }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then ext="${GITHUB_REF_NAME%-*}"; else ext="$INPUT"; fi
+          case "$ext" in
+            ""|*/*|.*) echo "not an extension of this repository: '$ext'"; exit 1 ;;
+          esac
+          echo "ext=$ext" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: which
+    name: ${{ matrix.key }}
+    env:
+      EXT: ${{ needs.which.outputs.ext }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: macos-aarch64
+            runner: macos-15
+            ray: raylang-aarch64-apple-darwin.tar.gz
+          - key: macos-x86_64
+            runner: macos-15-intel
+            ray: raylang-x86_64-apple-darwin.tar.gz
+          - key: linux-x86_64
+            runner: ubuntu-24.04
+            ray: raylang-x86_64-unknown-linux-gnu.tar.gz
+          - key: linux-aarch64
+            runner: ubuntu-24.04-arm
+            ray: raylang-aarch64-unknown-linux-gnu.tar.gz
+          - key: windows-x86_64
+            runner: windows-2025
+            ray: raylang-x86_64-pc-windows-msvc.zip
+          - key: windows-aarch64
+            runner: windows-11-arm
+            ray: raylang-aarch64-pc-windows-msvc.zip
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Programs
+        id: programs
+        run: |
+          test -f "$EXT/extension.json" || { echo "no extension at $EXT"; exit 1; }
+          if ls "$EXT"/server/*.ray >/dev/null 2>&1; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$EXT has no programs: it is zipped once, by the pack job"
+            echo "any=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install ray
+        if: steps.programs.outputs.any == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RAY_TAG: ${{ inputs.ray }}
+        run: |
+          dir="$RUNNER_TEMP/ray"
+          mkdir -p "$dir"
+          gh release download $RAY_TAG --repo ray-language/raylang --pattern "${{ matrix.ray }}" --dir "$dir"
+          cd "$dir"
+          case "${{ matrix.ray }}" in
+            *.zip)
+              # Windows runners no longer have unzip: PowerShell there.
+              if command -v unzip >/dev/null 2>&1; then
+                unzip -q "${{ matrix.ray }}"
+              else
+                powershell -NoProfile -Command "Expand-Archive -Force -Path '${{ matrix.ray }}' -DestinationPath ."
+              fi ;;
+            *) tar xzf "${{ matrix.ray }}" ;;
+          esac
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Toolchain
+        if: steps.programs.outputs.any == 'true'
+        run: |
+          ray version
+          command -v cargo >/dev/null 2>&1 || ray toolchain install
+          ray toolchain status
+
+      # Named as `make example-extension` names them: the source's name with
+      # its underscores as dashes, .exe on Windows.
+      - name: Build
+        if: steps.programs.outputs.any == 'true'
+        run: |
+          out="$EXT/bin/${{ matrix.key }}"
+          mkdir -p "$out"
+          cd "$EXT/server"
+          if [ -f ray.toml ]; then ray fetch; fi
+          for src in *.ray; do
+            name="${src%.ray}"
+            ray build --native --release "$src"
+            case "${{ matrix.key }}" in
+              windows-*) made="$name.exe"; ext=".exe" ;;
+              *) made="$name"; ext="" ;;
+            esac
+            test -f "$made" || { echo "ray build made no $made"; ls -la; exit 1; }
+            mv "$made" "../bin/${{ matrix.key }}/$(echo "$name" | tr _ -)$ext"
+          done
+          ls -l "../bin/${{ matrix.key }}"
+
+      # Every command extension.json names for this platform has to be there.
+      - name: Check the manifest's commands
+        if: steps.programs.outputs.any == 'true'
+        run: |
+          # A list or a string, as a service's command may be written.
+          { grep -oE "\"${{ matrix.key }}\": *\[? *\"[^\"]*\"" "$EXT/extension.json" || true; } |
+            sed -E 's/.*"([^"]*)"$/\1/' | sort -u |
+          while IFS= read -r cmd; do
+            test -f "$EXT/$cmd" || { echo "extension.json names $cmd, which was not built"; exit 1; }
+            echo "built: $cmd"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: steps.programs.outputs.any == 'true'
+        with:
+          name: bin-${{ matrix.key }}
+          path: ${{ env.EXT }}/bin/${{ matrix.key }}
+          if-no-files-found: error
+          retention-days: 3
+
+  pack:
+    needs: [which, build]
+    runs-on: ubuntu-24.04
+    env:
+      EXT: ${{ needs.which.outputs.ext }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: ${{ runner.temp }}/bins
+
+      - name: Zip
+        id: zip
+        run: |
+          echo "id=$(sh tools/pack_extension.sh --field id "$EXT")" >> "$GITHUB_OUTPUT"
+          rm -rf "$EXT/bin"
+          if [ -d "$RUNNER_TEMP/bins" ]; then
+            mkdir -p "$EXT/bin"
+            for d in "$RUNNER_TEMP"/bins/bin-*; do
+              cp -R "$d" "$EXT/bin/${d##*/bin-}"
+            done
+          fi
+          sh tools/pack_extension.sh "$EXT" dist
+          for z in dist/*.zip; do
+            unzip -Z "$z"
+            echo "$(sha256sum "$z" | cut -d' ' -f1)  $(wc -c < "$z")  $(basename "$z")"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension-${{ steps.zip.outputs.id }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [which, pack]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      EXT: ${{ needs.which.outputs.ext }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: extension-*
+          path: dist
+          merge-multiple: true
+
+      # The tag must be the id and the version extension.json says: the
+      # index checks that every zip holds the version its entry names.
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id="$(sh tools/pack_extension.sh --field id "$EXT")"
+          version="$(sh tools/pack_extension.sh --field version "$EXT")"
+          test "$GITHUB_REF_NAME" = "$id-$version" ||
+            { echo "the tag is $GITHUB_REF_NAME, and $EXT/extension.json says $id $version"; exit 1; }
+          files=(dist/*.zip)
+          for f in icon.png README.md; do
+            if [ -f "$EXT/$f" ]; then files+=("$EXT/$f"); fi
+          done
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --title "$id $version" \
+            --notes "Built from $EXT by the build workflow. Installed from the editor's extension index."
+          for z in dist/*.zip; do
+            echo "$(sha256sum "$z" | cut -d' ' -f1)  $(wc -c < "$z")  $(basename "$z")"
+          done

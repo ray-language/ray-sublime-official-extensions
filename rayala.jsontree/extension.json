@@ -1,0 +1,56 @@
+{
+    "id": "rayala.jsontree",
+    "name": "JSON / YAML Explorer",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "The JSON or YAML document the caret is in as a tree; a node clicked goes to it. The path of a key (servers[2].host) on hover and, for the caret, in the status bar, to copy.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": ["onPanel:jsontree.outline", "onCommand:jsontree.path", "onHover"],
+    "events": ["selection", "change", "save", "close"],
+    "permissions": ["process"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/jsontree"],
+            "macos-x86_64": ["bin/macos-x86_64/jsontree"],
+            "linux-x86_64": ["bin/linux-x86_64/jsontree"],
+            "linux-aarch64": ["bin/linux-aarch64/jsontree"],
+            "windows-x86_64": ["bin/windows-x86_64/jsontree.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/jsontree.exe"]
+        },
+        "dev": ["ray", "run", "server/jsontree.ray"]
+    },
+    "contributes": {
+        "panels": [{ "id": "jsontree.outline", "title": "JSON / YAML", "kind": "tree" }],
+        "commands": [
+            { "id": "jsontree.path", "title": "JSON Explorer: Path at the Caret", "run": "service" },
+            { "id": "jsontree.reveal", "title": "JSON Explorer: Go to Node", "run": "service" }
+        ],
+        "hovers": [
+            {
+                "files": [
+                    "*.json",
+                    "*.jsonc",
+                    "*.json5",
+                    "*.geojson",
+                    "*.webmanifest",
+                    "*.code-workspace",
+                    "*.sublime-settings",
+                    "*.sublime-keymap",
+                    "*.sublime-project",
+                    "*.sublime-commands",
+                    "*.sublime-menu",
+                    "*.yaml",
+                    "*.yml"
+                ]
+            }
+        ],
+        "menus": {
+            "editor_context": [
+                {
+                    "command": "jsontree.path",
+                    "files": ["*.json", "*.jsonc", "*.json5", "*.geojson", "*.yaml", "*.yml"]
+                }
+            ]
+        }
+    }
+}

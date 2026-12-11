@@ -1,0 +1,1061 @@
+// The raylang toolkit's service: what the language server (`ray lsp`, which
+// the editor already runs) does not do. An extension's own program, in
+// raylang, built with `ray build --native` (make example-extension).
+//
+//   the panel raylang.project   Tests: the project's @test functions by file,
+//                               each with how it last went; Packages: the
+//                               dependencies of ray.toml (ray/treeChildren)
+//   running tests               all, a file's, or the one at the caret, with
+//                               the command of raylang.test_command; while
+//                               they run, a progress item that stops them
+//   what failed                 a problem where it happened
+//                               (ray/publishDiagnostics), and the count in
+//                               the status bar
+//   packages                    Add Package… (from `ray search`) and Remove
+//                               Package… (`ray add`, `ray remove`)
+//   the web sheet raylang.doc   a symbol's or a module's documentation, as
+//                               `ray mcp`'s ray_doc gives it (ui/doc.html)
+//
+// Only the loop writes to stdout: a fiber hands what it has to say to the
+// loop (Event.out). No fiber calls a closure made in the function that
+// spawned it (findings #584).
+
+import std/fs;
+import std/io;
+import std/json;
+import std/process;
+import std/time;
+
+struct State {
+    folder: string,
+    test_command: string,
+    test_on_save: bool,
+    next_id: int,
+    waiting: Map<int, Waiting>,
+    events: Channel<Event>,
+    // How each test last went, by "<file>\u{1}<name>".
+    results: Map<string, Outcome>,
+    // The tests under way: their process, what was asked, since when, and
+    // how many seconds of it the reader has been told.
+    proc: Option<process.Proc>,
+    run_title: string,
+    started: int,
+    said: int,
+    // The reader stopped the run under way.
+    stopped: bool,
+}
+
+struct Event {
+    input: Option<bytes>,
+    out: Option<string>,
+    ran: Option<Ran>,
+}
+
+// A run of tests that ended: what was asked, and all it wrote.
+struct Ran {
+    file: string,
+    output: string,
+}
+
+struct Waiting {
+    purpose: string,
+}
+
+struct Outcome {
+    ok: bool,
+    detail: string,
+    // Where it failed, one-based; 0 when not said.
+    line: int,
+}
+
+// A @test function: its name and the line of its `fn`, zero-based.
+struct Test {
+    name: string,
+    line: int,
+}
+
+const SEP: string = "\u{1}";
+
+const SKIP_DIRS: [string] = ["node_modules", "target", "dist", "build", "bundle"];
+
+const DEFAULT_COMMAND: string = "ray test \${file} \${filter}";
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        folder: "",
+        test_command: DEFAULT_COMMAND,
+        test_on_save: false,
+        next_id: 1,
+        waiting: Map.new(),
+        events: Channel.new(),
+        results: Map.new(),
+        proc: Option.None,
+        run_title: "",
+        started: 0,
+        said: 0,
+        stopped: false
+    };
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(events, Event { input: chunk, out: Option.None, ran: Option.None });
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 250);
+        var draining = true;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    let quiet = ev.out.is_some() || ev.ran.is_some();
+                    match (ev.out) {
+                        Option.Some(text) => say(text),
+                        Option.None => { },
+                    }
+                    match (ev.ran) {
+                        Option.Some(ran) => tests_ran(st, ran),
+                        Option.None => { },
+                    }
+                    if (!quiet) {
+                        match (ev.input) {
+                            Option.Some(chunk) => {
+                                buf = buf + chunk;
+                            },
+                            Option.None => {
+                                running = false;
+                            },
+                        }
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        tell_progress(st);
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        stop_tests(st);
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    stop_tests(st);
+    0
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (st.waiting.get(asked)) {
+            Option.Some(w) => {
+                st.waiting.remove(asked);
+                answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull));
+            },
+            Option.None => { },
+        }
+        return;
+    }
+    if (method == "initialize") {
+        st.folder = json.get_string(params, "folder").unwrap_or("");
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        reply(id, "{\"capabilities\": {}}");
+    } else if (method == "ray/didChangeSettings") {
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+    } else if (method == "ray/didSave") {
+        let path = json.get_string(params, "path").unwrap_or("");
+        if (st.test_on_save && path.ends_with(".ray") && is_project(st)) {
+            let rel = relative(st, path);
+            if (tests_in("${st.folder}/${rel}").len() > 0 && st.proc.is_none()) {
+                run_tests(st, rel, "");
+            }
+        }
+    } else if (method == "ray/runCommand") {
+        reply(id, "null");
+        let command = json.get_string(params, "command").unwrap_or("");
+        let context = json.member(params, "context").unwrap_or(json.Json.JNull);
+        run_command(st, command, context);
+    } else if (method == "ray/treeChildren") {
+        reply(
+            id,
+            json.obj()
+                .field("nodes", tree_children(st, json.get_string(params, "node").unwrap_or("")))
+                .render()
+        );
+    } else if (method == "ray/viewMessage") {
+        let instance = json.get_int(params, "instance").unwrap_or(-1);
+        let message = json.member(params, "message").unwrap_or(json.Json.JNull);
+        let symbol = if (json.get_string(message, "type").unwrap_or("") == "lookup") {
+            json.get_string(message, "symbol").unwrap_or("")
+        } else {
+            json.get_string(params, "context").unwrap_or("")
+        };
+        let folder = if (is_project(st)) { st.folder } else { "" };
+        let events = st.events;
+        let _f = spawn(fn() -> unit {
+            let answer = match (doc_text(folder, symbol)) {
+                Result.Ok(text) => json.obj().field("type", "doc").field("symbol", symbol).field("text", text),
+                Result.Err(e) => json.obj().field("type", "error").field("message", e),
+            };
+            send(
+                events,
+                out_event(
+                    notification(
+                        "ray/postMessage",
+                        json.obj().field("instance", instance).field("message", answer).render()
+                    )
+                )
+            );
+        });
+    } else if (method == "ray/cancelProgress") {
+        if (json.get_string(params, "token").unwrap_or("") == "tests") {
+            stop_tests(st);
+        }
+    } else if (method == "ray/activate" || method == "initialized") {
+        // Nothing until something is asked.
+    } else if (method == "shutdown") {
+        stop_tests(st);
+        reply(id, "null");
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+fn take_settings(st: State, settings: json.Json) -> unit {
+    let command = json.get_string(settings, "raylang.test_command").unwrap_or("").trim();
+    st.test_command = if (command == "") { DEFAULT_COMMAND } else { command };
+    st.test_on_save = json.get_bool(settings, "raylang.test_on_save").unwrap_or(false);
+}
+
+fn is_project(st: State) -> bool {
+    st.folder != "" && fs.is_file("${st.folder}/ray.toml")
+}
+
+fn run_command(st: State, command: string, context: json.Json) -> unit {
+    let node = json.get_string(context, "node").unwrap_or("");
+    let path = json.get_string(context, "path").unwrap_or("");
+    if (command == "raylang.lookup") {
+        let selection = json.member(context, "selection").unwrap_or(json.Json.JNull);
+        let picked = json.get_string(selection, "text").unwrap_or("").trim();
+        ask(
+            st,
+            "ray/input",
+            json.obj()
+                .field("title", "raylang: look up")
+                .field("prompt", "A symbol (json.parse, len) or a module (std/json)")
+                .field("value", if (picked.contains("\n") || picked.len() > 80) { "" } else { picked })
+                .render(),
+            Waiting { purpose: "lookup" }
+        );
+        return;
+    }
+    if (!is_project(st)) {
+        note("raylang: the open folder has no ray.toml");
+        return;
+    }
+    if (command == "raylang.stop") {
+        if (st.proc.is_none()) {
+            note("raylang: no tests are running");
+        }
+        stop_tests(st);
+    } else if (command == "raylang.run_all") {
+        run_tests(st, "", "");
+    } else if (command == "raylang.run_file") {
+        let rel = if (node.starts_with("runfile${SEP}")) {
+            node.substring("runfile${SEP}".len(), node.len())
+        } else {
+            relative(st, path)
+        };
+        if (rel == "" || !rel.ends_with(".ray")) {
+            note("raylang: run it from a .ray file, or from the raylang panel");
+            return;
+        }
+        run_tests(st, rel, "");
+    } else if (command == "raylang.run_test") {
+        if (path == "" || !path.ends_with(".ray")) {
+            note("raylang: put the caret in a test of a .ray file");
+            return;
+        }
+        let selection = json.member(context, "selection").unwrap_or(json.Json.JNull);
+        let start = json.member(selection, "start").unwrap_or(json.Json.JNull);
+        let line = json.get_int(start, "line").unwrap_or(0);
+        let rel = relative(st, path);
+        match (test_at(tests_in("${st.folder}/${rel}"), line)) {
+            Option.Some(t) => run_tests(st, rel, t.name),
+            Option.None => note("raylang: the caret is not in a @test function"),
+        }
+    } else if (command == "raylang.open_test" && node.starts_with("test${SEP}")) {
+        // "test" SEP file SEP name SEP line
+        let parts = node.split(SEP);
+        if (parts.len() < 4) {
+            return;
+        }
+        let key = "${parts[1]}${SEP}${parts[2]}";
+        // Where it failed, when it did; else where it is.
+        let line = match (st.results.get(key)) {
+            Option.Some(o) => if (!o.ok && o.line > 0) {
+                o.line - 1
+            } else {
+                parse_int(parts[3]).unwrap_or(0)
+            },
+            Option.None => parse_int(parts[3]).unwrap_or(0),
+        };
+        ask(
+            st,
+            "ray/showDocument",
+            json.obj()
+                .field("path", parts[1])
+                .field("range", json.obj().field("start", json.obj().field("line", line).field("character", 0)))
+                .render(),
+            Waiting { purpose: "shown" }
+        );
+    } else if (command == "raylang.add_package") {
+        let folder = st.folder;
+        let have = dependencies(st);
+        let id = st.next_id;
+        st.next_id = st.next_id + 1;
+        st.waiting.insert(id, Waiting { purpose: "add" });
+        let events = st.events;
+        let _f = spawn(fn() -> unit {
+            let text = match (run_ray(folder, ["search"], 30000)) {
+                Result.Ok(out) => {
+                    var items = json.arr();
+                    var n = 0;
+                    for line in out.split("\n") {
+                        let l = line.trim();
+                        let cut = l.index_of(" ").unwrap_or(-1);
+                        if (cut <= 0) {
+                            continue;
+                        }
+                        let name = l.substring(0, cut);
+                        var taken = false;
+                        for d in have {
+                            if (d.0 == name) {
+                                taken = true;
+                            }
+                        }
+                        if (!taken) {
+                            items = items.item(json.obj()
+                                .field("label", name)
+                                .field("detail", l.substring(cut + 1, l.len()).trim()));
+                            n = n + 1;
+                        }
+                    }
+                    if (n == 0) {
+                        note_text("raylang: the index has no package this project lacks")
+                    } else {
+                        "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": \"ray/quickPick\", \"params\": ${json.obj().field("title", "Add a package").field("items", items).render()}}"
+                    }
+                },
+                Result.Err(e) => note_text("raylang: the index did not answer: ${e}"),
+            };
+            send(events, out_event(text));
+        });
+    } else if (command == "raylang.remove_package") {
+        var items = json.arr();
+        let have = dependencies(st);
+        if (have.len() == 0) {
+            note("raylang: ray.toml has no dependencies");
+            return;
+        }
+        for d in have {
+            items = items.item(json.obj().field("label", d.0).field("detail", d.1));
+        }
+        ask(
+            st,
+            "ray/quickPick",
+            json.obj().field("title", "Remove a package").field("items", items).render(),
+            Waiting { purpose: "remove" }
+        );
+    }
+}
+
+// An answer from the editor (null when the reader dismissed it).
+fn answered(st: State, w: Waiting, result: json.Json) -> unit {
+    if (json.is_null(result) || w.purpose == "shown" || w.purpose == "opened") {
+        return;
+    }
+    if (w.purpose == "lookup") {
+        let symbol = json.as_string(result).unwrap_or("").trim();
+        if (symbol == "") {
+            return;
+        }
+        ask(
+            st,
+            "ray/openSheet",
+            json.obj()
+                .field("sheet", "raylang.doc")
+                .field("title", symbol)
+                .field("context", symbol)
+                .render(),
+            Waiting { purpose: "opened" }
+        );
+    } else if (w.purpose == "add" || w.purpose == "remove") {
+        let name = json.get_string(result, "label").unwrap_or("");
+        if (name == "") {
+            return;
+        }
+        let verb = if (w.purpose == "add") { "add" } else { "remove" };
+        let folder = st.folder;
+        let events = st.events;
+        let _f = spawn(fn() -> unit {
+            let said = match (run_ray(folder, [verb, name], 120000)) {
+                Result.Ok(_out) => "raylang: ${name} ${if (verb == "add") { "added to" } else { "removed from" }} ray.toml",
+                Result.Err(e) => "raylang: ray ${verb} ${name} failed: ${e}",
+            };
+            send(events, out_event(note_text(said)));
+            send(
+                events,
+                out_event(
+                    notification(
+                        "ray/refreshPanel",
+                        json.obj().field("panel", "raylang.project").render()
+                    )
+                )
+            );
+        });
+    }
+}
+
+// `ray <args>` in the folder: its output, or why it failed (its first line
+// of complaint).
+fn run_ray(folder: string, args: [string], timeout: int) -> Result<string, string> {
+    var cmd = process.cmd("ray", args).timeout_ms(timeout).merge_output();
+    if (folder != "") {
+        cmd = cmd.dir(folder);
+    }
+    let out = cmd.run()?;
+    let text = from_utf8(out.stdout).unwrap_or("");
+    if (out.timed_out) {
+        return Result.Err("it took longer than ${timeout / 1000} s");
+    }
+    match (out.exit) {
+        process.Exit.Code(0) => Result.Ok(text),
+        _ => Result.Err(first_line(text)),
+    }
+}
+
+fn first_line(text: string) -> string {
+    for line in text.split("\n") {
+        if (line.trim() != "") {
+            return line.trim();
+        }
+    }
+    "it failed without a word"
+}
+
+// --- the documentation ---
+
+// What `ray mcp`'s ray_doc says about a symbol: one session, three messages
+// in, the answer to the third out.
+fn doc_text(folder: string, symbol: string) -> Result<string, string> {
+    if (symbol.trim() == "") {
+        return Result.Err("Type a symbol (json.parse) or a module (std/json).");
+    }
+    var arguments = json.obj().field("symbol", symbol.trim());
+    if (folder != "") {
+        arguments = arguments.field("path", folder);
+    }
+    let asked = "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"initialize\", \"params\": {\"protocolVersion\": \"2024-11-05\", \"capabilities\": {}, \"clientInfo\": {\"name\": \"ray-sublime\", \"version\": \"0\"}}}\n{\"jsonrpc\": \"2.0\", \"method\": \"notifications/initialized\"}\n{\"jsonrpc\": \"2.0\", \"id\": 2, \"method\": \"tools/call\", \"params\": {\"name\": \"ray_doc\", \"arguments\": ${arguments.render()}}}\n";
+    var cmd = process.cmd("ray", ["mcp"]).stdin(asked.to_bytes()).timeout_ms(20000);
+    if (folder != "") {
+        cmd = cmd.dir(folder);
+    }
+    let out = match (cmd.run()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            return Result.Err("cannot run ray: ${e}");
+        },
+    };
+    for line in from_utf8(out.stdout).unwrap_or("").split("\n") {
+        let msg = match (json.parse(line)) {
+            Result.Ok(v) => v,
+            Result.Err(_e) => {
+                continue;
+            },
+        };
+        if (json.get_int(msg, "id").unwrap_or(0) != 2) {
+            continue;
+        }
+        let result = json.member(msg, "result").unwrap_or(json.Json.JNull);
+        for part in json.get_array(result, "content").unwrap_or([]) {
+            return Result.Ok(json.get_string(part, "text").unwrap_or(""));
+        }
+    }
+    Result.Err("ray mcp said nothing about ${symbol}")
+}
+
+// --- the tests there are ---
+
+// The project's .ray files with @test functions, relative to the folder:
+// tests/ first, then the rest.
+fn test_files(st: State) -> [string] {
+    var found: [string] = [];
+    walk(st.folder, "", 0, found);
+    var first: [string] = [];
+    var rest: [string] = [];
+    for f in found {
+        if (f.starts_with("tests/")) {
+            first.push(f);
+        } else {
+            rest.push(f);
+        }
+    }
+    first = first.sort();
+    rest = rest.sort();
+    for f in rest {
+        first.push(f);
+    }
+    first
+}
+
+fn walk(root: string, rel: string, depth: int, out: [string]) -> unit {
+    if (depth > 6 || out.len() >= 500) {
+        return;
+    }
+    let dir = if (rel == "") { root } else { "${root}/${rel}" };
+    let names = match (fs.list_dir(dir)) {
+        Result.Ok(v) => v,
+        Result.Err(_e) => {
+            return;
+        },
+    };
+    for name in names {
+        if (name.starts_with(".") || SKIP_DIRS.contains(name)) {
+            continue;
+        }
+        let child = if (rel == "") { name } else { "${rel}/${name}" };
+        let path = "${root}/${child}";
+        if (fs.is_dir(path)) {
+            walk(root, child, depth + 1, out);
+        } else if (name.ends_with(".ray") && tests_in(path).len() > 0) {
+            out.push(child);
+        }
+    }
+}
+
+// The @test functions of a file, in order.
+pub fn tests_in(path: string) -> [Test] {
+    tests_of(fs.read_file(path).unwrap_or(""))
+}
+
+pub fn tests_of(text: string) -> [Test] {
+    var out: [Test] = [];
+    if (!text.contains("@test")) {
+        return out;
+    }
+    var marked = false;
+    var n = 0;
+    for raw in text.split("\n") {
+        let line = raw.trim();
+        if (line == "@test" || line.starts_with("@test ") || line.starts_with("@test(")) {
+            marked = true;
+        } else if (marked && line != "" && !line.starts_with("//") && !line.starts_with("@")) {
+            var rest = line;
+            if (rest.starts_with("pub ")) {
+                rest = rest.substring(4, rest.len()).trim();
+            }
+            if (rest.starts_with("fn ")) {
+                let paren = rest.index_of("(").unwrap_or(rest.len());
+                out.push(Test { name: rest.substring(3, paren).trim(), line: n });
+            }
+            marked = false;
+        }
+        n = n + 1;
+    }
+    out
+}
+
+// The test the caret is in: the last one that starts at or before the line
+// (its @test line counts as its own).
+pub fn test_at(tests: [Test], line: int) -> Option<Test> {
+    var found: Option<Test> = Option.None;
+    for t in tests {
+        if (t.line <= line + 1) {
+            found = Option.Some(t);
+        }
+    }
+    found
+}
+
+// --- running them ---
+
+// The words of the command, with the file and the filter put in; a word
+// left empty is dropped.
+pub fn command_words(command: string, file: string, filter: string) -> [string] {
+    var out: [string] = [];
+    for word in command.split(" ") {
+        let w = word.trim().replace("\${file}", file).replace("\${filter}", filter);
+        if (w != "") {
+            out.push(w);
+        }
+    }
+    out
+}
+
+fn run_tests(st: State, file: string, filter: string) -> unit {
+    if (st.proc.is_some()) {
+        note("raylang: tests are already running (raylang: Stop the Tests)");
+        return;
+    }
+    let words = command_words(st.test_command, file, filter);
+    if (words.len() == 0) {
+        note("raylang: raylang.test_command is empty");
+        return;
+    }
+    var args: [string] = [];
+    var i = 1;
+    while (i < words.len()) {
+        args.push(words[i]);
+        i = i + 1;
+    }
+    let p = match (process.cmd(words[0], args).dir(st.folder).merge_output().stream()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            note("raylang: cannot run ${words[0]}: ${e}");
+            return;
+        },
+    };
+    st.proc = Option.Some(p);
+    st.started = time.now();
+    st.said = 0;
+    st.stopped = false;
+    st.run_title = if (filter != "") {
+        "Running ${filter}"
+    } else if (file != "") {
+        "Running the tests of ${file}"
+    } else {
+        "Running all tests"
+    };
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        let nothing: [int] = [];
+        var all = bytes_of(nothing);
+        var reading = true;
+        while (reading) {
+            match (recv(p.out)) {
+                Option.Some(chunk) => {
+                    all = all + chunk;
+                },
+                Option.None => {
+                    reading = false;
+                },
+            }
+        }
+        let _exit = p.wait();
+        send(
+            events,
+            Event {
+                input: Option.None,
+                out: Option.None,
+                ran: Option.Some(Ran { file: file, output: from_utf8(all).unwrap_or("") })
+            }
+        );
+    });
+}
+
+fn stop_tests(st: State) -> unit {
+    match (st.proc) {
+        Option.Some(p) => {
+            st.stopped = true;
+            p.kill(true);
+        },
+        Option.None => { },
+    }
+}
+
+fn tell_progress(st: State) -> unit {
+    if (st.proc.is_none()) {
+        return;
+    }
+    let seconds = (time.now() - st.started) / 1000;
+    if (seconds > st.said) {
+        st.said = seconds;
+        tell(
+            "ray/progress",
+            json.obj()
+                .field("token", "tests")
+                .field("title", st.run_title)
+                .field("message", "${seconds} s")
+                .field("cancellable", true)
+                .render()
+        );
+    }
+}
+
+// What a run wrote, read: each test's line (`ok name (1 ms)`, `FAIL name`
+// and under it why and where: `at module:line:column`).
+pub fn outcomes_of(output: string) -> [(string, Outcome)] {
+    var out: [(string, Outcome)] = [];
+    var failing = "";
+    var why: [string] = [];
+    var at = 0;
+    for raw in output.split("\n") {
+        let line = raw.trim();
+        let ok = line.starts_with("ok ");
+        let fail = line.starts_with("FAIL ");
+        if (ok || fail || line == "" || line.starts_with("result:")) {
+            if (failing != "") {
+                out.push((failing, Outcome { ok: false, detail: why.join(" · "), line: at }));
+                failing = "";
+                why = [];
+                at = 0;
+            }
+        }
+        if (ok) {
+            let rest = line.substring(3, line.len()).trim();
+            let cut = rest.index_of(" ").unwrap_or(rest.len());
+            out.push(
+                (
+                    rest.substring(0, cut),
+                    Outcome { ok: true, detail: rest.substring(cut, rest.len()).trim(), line: 0 }
+                )
+            );
+        } else if (fail) {
+            failing = line.substring(5, line.len()).trim();
+        } else if (failing != "" && line != "") {
+            if (line.starts_with("at ")) {
+                // at module:line:column
+                let parts = line.split(":");
+                if (parts.len() >= 2) {
+                    at = parse_int(parts[parts.len() - 2]).unwrap_or(0);
+                }
+            } else {
+                why.push(line);
+            }
+        }
+    }
+    if (failing != "") {
+        out.push((failing, Outcome { ok: false, detail: why.join(" · "), line: at }));
+    }
+    out
+}
+
+// A run ended: each test's outcome kept, the failures as problems where they
+// happened, the count in the status bar, the panel drawn again.
+fn tests_ran(st: State, ran: Ran) -> unit {
+    st.proc = Option.None;
+    if (st.said > 0) {
+        tell("ray/progress", "{\"token\": \"tests\", \"done\": true}");
+    }
+    if (st.stopped) {
+        st.stopped = false;
+        note("raylang: the tests were stopped");
+        return;
+    }
+    let found = outcomes_of(ran.output);
+    // Which file each test is in: the one asked for, or the one that has it.
+    let files = if (ran.file != "") { [ran.file] } else { test_files(st) };
+    var names: Map<string, string> = Map.new();
+    for f in files {
+        for t in tests_in("${st.folder}/${f}") {
+            if (names.get(t.name).is_none()) {
+                names.insert(t.name, f);
+            }
+        }
+    }
+    var failed = 0;
+    var touched: [string] = [];
+    for pair in found {
+        let file = names.get(pair.0).unwrap_or(ran.file);
+        if (!pair.1.ok) {
+            failed = failed + 1;
+        }
+        if (file == "") {
+            continue;
+        }
+        st.results.insert("${file}${SEP}${pair.0}", pair.1);
+        if (!touched.contains(file)) {
+            touched.push(file);
+        }
+    }
+    for file in touched {
+        var problems = json.arr();
+        for t in tests_in("${st.folder}/${file}") {
+            match (st.results.get("${file}${SEP}${t.name}")) {
+                Option.Some(o) => {
+                    if (!o.ok) {
+                        let line = if (o.line > 0) { o.line - 1 } else { t.line };
+                        problems = problems.item(json.obj()
+                            .field("range", json.obj()
+                            .field("start", json.obj().field("line", line).field("character", 0)))
+                            .field("severity", 1)
+                            .field("source", "ray test")
+                            .field("message", "${t.name} failed: ${o.detail}"));
+                    }
+                },
+                Option.None => { },
+            }
+        }
+        tell(
+            "ray/publishDiagnostics",
+            json.obj().field("path", "${st.folder}/${file}").field("diagnostics", problems).render()
+        );
+    }
+    if (found.len() == 0) {
+        // Nothing ran: it did not compile, or the command is wrong.
+        note("raylang: no test ran: ${first_line(ran.output)}");
+        tell(
+            "ray/setStatus",
+            json.obj()
+                .field("text", "✗ tests did not run")
+                .field("command", "raylang.run_all")
+                .render()
+        );
+    } else {
+        let text = if (failed > 0) {
+            "✗ ${failed} of ${found.len()} tests failed"
+        } else {
+            if (found.len() == 1) { "✓ 1 test" } else { "✓ ${found.len()} tests" }
+        };
+        tell(
+            "ray/setStatus",
+            json.obj()
+                .field("text", text)
+                .field("tooltip", "Click to run all the tests again")
+                .field("command", "raylang.run_all")
+                .render()
+        );
+        if (failed > 0) {
+            note("raylang: ${failed} of ${found.len()} tests failed");
+        }
+    }
+    tell("ray/refreshPanel", json.obj().field("panel", "raylang.project").render());
+}
+
+// --- the panel ---
+
+fn tree_children(st: State, node: string) -> json.Arr {
+    var nodes = json.arr();
+    if (!is_project(st)) {
+        if (node == "") {
+            nodes = nodes.item(json.obj()
+                .field("id", "none")
+                .field("label", "The open folder has no ray.toml"));
+        }
+        return nodes;
+    }
+    if (node == "") {
+        var passed = 0;
+        var failed = 0;
+        for key in st.results.keys() {
+            match (st.results.get(key)) {
+                Option.Some(o) => {
+                    if (o.ok) {
+                        passed = passed + 1;
+                    } else {
+                        failed = failed + 1;
+                    }
+                },
+                Option.None => { },
+            }
+        }
+        let summary = if (passed + failed == 0) {
+            ""
+        } else if (failed > 0) {
+            "${failed} failed · ${passed} passed"
+        } else {
+            "${passed} passed"
+        };
+        nodes = nodes.item(json.obj()
+            .field("id", "tests")
+            .field("label", "Tests")
+            .field("detail", summary)
+            .field("expandable", true));
+        nodes = nodes.item(json.obj()
+            .field("id", "packages")
+            .field("label", "Packages")
+            .field("detail", "${dependencies(st).len()}")
+            .field("expandable", true));
+        nodes = nodes.item(json.obj()
+            .field("id", "lookup")
+            .field("label", "Look up a symbol…")
+            .field("command", "raylang.lookup"));
+    } else if (node == "tests") {
+        nodes = nodes.item(json.obj()
+            .field("id", "runall")
+            .field("label", "▶ Run all tests")
+            .field("command", "raylang.run_all"));
+        for file in test_files(st) {
+            let tests = tests_in("${st.folder}/${file}");
+            var failed = 0;
+            for t in tests {
+                match (st.results.get("${file}${SEP}${t.name}")) {
+                    Option.Some(o) => {
+                        if (!o.ok) {
+                            failed = failed + 1;
+                        }
+                    },
+                    Option.None => { },
+                }
+            }
+            let count = if (tests.len() == 1) { "1 test" } else { "${tests.len()} tests" };
+            nodes = nodes.item(json.obj()
+                .field("id", "file${SEP}${file}")
+                .field("label", file)
+                .field("detail", if (failed > 0) { "${count} · ${failed} failed" } else { count })
+                .field("expandable", true));
+        }
+    } else if (node.starts_with("file${SEP}")) {
+        let file = node.substring("file${SEP}".len(), node.len());
+        nodes = nodes.item(json.obj()
+            .field("id", "runfile${SEP}${file}")
+            .field("label", "▶ Run this file")
+            .field("command", "raylang.run_file"));
+        for t in tests_in("${st.folder}/${file}") {
+            let detail = match (st.results.get("${file}${SEP}${t.name}")) {
+                Option.Some(o) => if (o.ok) { "✓ ${o.detail}" } else { "✗ ${o.detail}" },
+                Option.None => "",
+            };
+            nodes = nodes.item(json.obj()
+                .field("id", "test${SEP}${file}${SEP}${t.name}${SEP}${t.line}")
+                .field("label", t.name)
+                .field("detail", detail)
+                .field("command", "raylang.open_test"));
+        }
+    } else if (node == "packages") {
+        nodes = nodes.item(json.obj()
+            .field("id", "add")
+            .field("label", "＋ Add package…")
+            .field("command", "raylang.add_package"));
+        for d in dependencies(st) {
+            nodes = nodes.item(json.obj()
+                .field("id", "dep${SEP}${d.0}")
+                .field("label", d.0)
+                .field("detail", d.1));
+        }
+    }
+    nodes
+}
+
+// The [dependencies] of the folder's ray.toml: name and requirement.
+fn dependencies(st: State) -> [(string, string)] {
+    dependencies_of(fs.read_file("${st.folder}/ray.toml").unwrap_or(""))
+}
+
+pub fn dependencies_of(toml: string) -> [(string, string)] {
+    var out: [(string, string)] = [];
+    var inside = false;
+    for raw in toml.split("\n") {
+        let line = raw.trim();
+        if (line.starts_with("[")) {
+            inside = line == "[dependencies]";
+            continue;
+        }
+        if (!inside || line == "" || line.starts_with("#")) {
+            continue;
+        }
+        let eq = line.index_of("=").unwrap_or(-1);
+        if (eq > 0) {
+            out.push(
+                (
+                    line.substring(0, eq).trim(),
+                    line.substring(eq + 1, line.len()).trim().replace("\"", "")
+                )
+            );
+        }
+    }
+    out
+}
+
+fn relative(st: State, path: string) -> string {
+    if (st.folder != "" && path.starts_with("${st.folder}/")) {
+        path.substring(st.folder.len() + 1, path.len())
+    } else {
+        path
+    }
+}
+
+// --- the wire ---
+
+fn ask(st: State, method: string, params: string, w: Waiting) -> unit {
+    let id = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(id, w);
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": ${quoted(method)}, \"params\": ${params}}"
+    );
+}
+
+fn note(text: string) -> unit {
+    say(note_text(text));
+}
+
+fn note_text(text: string) -> string {
+    notification("ray/showMessage", json.obj().field("message", text).render())
+}
+
+fn notification(method: string, params: string) -> string {
+    "{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}"
+}
+
+fn out_event(text: string) -> Event {
+    Event { input: Option.None, out: Option.Some(text), ran: Option.None }
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say(notification(method, params));
+}

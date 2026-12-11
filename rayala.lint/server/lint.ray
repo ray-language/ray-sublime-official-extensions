@@ -1,0 +1,706 @@
+// The linters' service: an extension's own program, in raylang, built with
+// `ray build --native` (make example-extension). It runs a linter on a file
+// and says what it found as the file's problems (ray/publishDiagnostics):
+//
+//   ShellCheck   .sh and .bash files    shellcheck -f json1 -
+//   Ruff         .py and .pyi files     ruff check --output-format json
+//                                       --stdin-filename <file> -
+//
+// The linter reads the editor's text on its stdin, so what is checked is
+// what is on screen, saved or not: when the file is opened, saved and, with
+// lint.on_change, a moment after each change. A linter that is not
+// installed is said once, and not tried again until its setting changes.
+//
+// Every run is a fiber of its own; a file is never checked twice at once
+// (a change that comes meanwhile is one more run after). Only the loop
+// writes to stdout, and no fiber calls a closure made in the function that
+// spawned it (findings #584).
+
+import std/io;
+import std/json;
+import std/process;
+
+struct State {
+    folder: string,
+    shellcheck: [string],
+    ruff: [string],
+    on_change: bool,
+    next_id: int,
+    waiting: Map<int, Waiting>,
+    events: Channel<Event>,
+    // The files being checked, the ones that changed meanwhile, the ones
+    // checked at least once, and the linters that could not be run.
+    running: Map<string, bool>,
+    dirty: Map<string, bool>,
+    checked: Map<string, string>,
+    missing: Map<string, bool>,
+    said: Map<string, bool>,
+}
+
+struct Event {
+    input: Option<bytes>,
+    got: Option<Got>,
+}
+
+// A run that ended: the file's problems as JSON, or why there are none to
+// give (the linter is not there, or it failed).
+struct Got {
+    path: string,
+    tool: string,
+    problems: string,
+    count: int,
+    missing: bool,
+    error: string,
+    // For a fix: the text the linter was given, and the one it gave back.
+    before: string,
+    fixed: Option<string>,
+}
+
+struct Waiting {
+    purpose: string,
+    path: string,
+    tool: string,
+    text: string,
+}
+
+const TIMEOUT_MS: int = 20000;
+
+const OUTPUT_CAP: int = 16777216;
+
+const MAX_PROBLEMS: int = 500;
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        folder: "",
+        shellcheck: ["shellcheck"],
+        ruff: ["ruff"],
+        on_change: true,
+        next_id: 1,
+        waiting: Map.new(),
+        events: Channel.new(),
+        running: Map.new(),
+        dirty: Map.new(),
+        checked: Map.new(),
+        missing: Map.new(),
+        said: Map.new()
+    };
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(events, Event { input: chunk, got: Option.None });
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 1000);
+        var draining = true;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    match (ev.got) {
+                        Option.Some(got) => came_back(st, got),
+                        Option.None => match (ev.input) {
+                            Option.Some(chunk) => {
+                                buf = buf + chunk;
+                            },
+                            Option.None => {
+                                running = false;
+                            },
+                        },
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (st.waiting.get(asked)) {
+            Option.Some(w) => {
+                st.waiting.remove(asked);
+                let failed = json.member(msg, "error").is_some();
+                answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull), failed);
+            },
+            Option.None => { },
+        }
+        return;
+    }
+    let path = json.get_string(params, "path").unwrap_or("");
+    let language = json.get_string(params, "language").unwrap_or("");
+    if (method == "initialize") {
+        st.folder = json.get_string(params, "folder").unwrap_or("");
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        reply(id, "{\"capabilities\": {}}");
+    } else if (method == "ray/didChangeSettings") {
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        // Another program, perhaps: tried again, on every file being kept.
+        st.missing = Map.new();
+        st.said = Map.new();
+        for p in st.checked.keys() {
+            want(st, p, st.checked.get(p).unwrap_or(""));
+        }
+    } else if (method == "ray/didOpen" || method == "ray/didSave") {
+        want(st, path, tool_for(path, language));
+    } else if (method == "ray/didChange") {
+        if (st.on_change) {
+            want(st, path, tool_for(path, language));
+        }
+    } else if (method == "ray/didChangeSelection") {
+        // The file the caret is in when the service starts was opened
+        // before it: checked the first time it is heard of.
+        if (st.checked.get(path).is_none()) {
+            want(st, path, tool_for(path, language));
+        }
+    } else if (method == "ray/didClose") {
+        if (st.checked.get(path).is_some()) {
+            st.checked.remove(path);
+            st.dirty.remove(path);
+            publish(path, "[]");
+        }
+    } else if (method == "ray/runCommand") {
+        reply(id, "null");
+        let command = json.get_string(params, "command").unwrap_or("");
+        let file = json.get_string(json.member(params, "context").unwrap_or(json.Json.JNull), "path")
+            .unwrap_or("");
+        let tool = tool_for(file, "");
+        if (command == "lint.check") {
+            if (tool == "") {
+                note(
+                    "Linters: nothing here checks ${name_of(file)} (shell scripts and Python files are)"
+                );
+            } else {
+                st.missing.remove(tool);
+                st.said = Map.new();
+                want(st, file, tool);
+            }
+        } else if (command == "lint.ruff_fix") {
+            if (tool != "ruff") {
+                note("Ruff: run it on a Python file");
+            } else {
+                ask(
+                    st,
+                    "ray/readFile",
+                    json.obj().field("path", file).render(),
+                    Waiting { purpose: "fix", path: file, tool: tool, text: "" }
+                );
+            }
+        }
+    } else if (method == "ray/activate" || method == "initialized") {
+        // Nothing until a file is heard of.
+    } else if (method == "shutdown") {
+        reply(id, "null");
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+fn take_settings(st: State, settings: json.Json) -> unit {
+    let shellcheck = words(json.get_string(settings, "lint.shellcheck_command").unwrap_or(""));
+    st.shellcheck = if (shellcheck.len() == 0) { ["shellcheck"] } else { shellcheck };
+    let ruff = words(json.get_string(settings, "lint.ruff_command").unwrap_or(""));
+    st.ruff = if (ruff.len() == 0) { ["ruff"] } else { ruff };
+    st.on_change = json.get_bool(settings, "lint.on_change").unwrap_or(true);
+}
+
+// A program and its arguments, as a setting has them: split at spaces.
+pub fn words(said: string) -> [string] {
+    var out: [string] = [];
+    for part in said.split(" ") {
+        if (part.trim() != "") {
+            out.push(part.trim());
+        }
+    }
+    out
+}
+
+fn name_of(path: string) -> string {
+    let parts = path.replace("\\", "/").split("/");
+    parts[parts.len() - 1]
+}
+
+// Which linter checks a file: by its name, or by the language the editor
+// has it in. "" for none.
+pub fn tool_for(path: string, language: string) -> string {
+    let lower = path.to_lower();
+    if (lower.ends_with(".py") || lower.ends_with(".pyi")) {
+        return "ruff";
+    }
+    if (lower.ends_with(".sh") || lower.ends_with(".bash")) {
+        return "shellcheck";
+    }
+    // zsh is a shell ShellCheck does not read.
+    if (lower.ends_with(".zsh")) {
+        return "";
+    }
+    if (language == "python") {
+        return "ruff";
+    }
+    ""
+}
+
+// A file is to be checked: its text is asked for, unless it is being
+// checked now — then once more when that ends.
+fn want(st: State, path: string, tool: string) -> unit {
+    if (path == "" || tool == "" || st.missing.get(tool).unwrap_or(false)) {
+        return;
+    }
+    st.checked.insert(path, tool);
+    if (st.running.get(path).unwrap_or(false)) {
+        st.dirty.insert(path, true);
+        return;
+    }
+    st.running.insert(path, true);
+    ask(
+        st,
+        "ray/readFile",
+        json.obj().field("path", path).render(),
+        Waiting { purpose: "check", path: path, tool: tool, text: "" }
+    );
+}
+
+fn command_of(st: State, tool: string) -> [string] {
+    if (tool == "ruff") { st.ruff } else { st.shellcheck }
+}
+
+fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
+    if (w.purpose == "check") {
+        if (failed) {
+            st.running.remove(w.path);
+            return;
+        }
+        let text = json.get_string(result, "text").unwrap_or("");
+        let cmd = command_of(st, w.tool);
+        let folder = st.folder;
+        let path = w.path;
+        let tool = w.tool;
+        let events = st.events;
+        let _f = spawn(fn() -> unit {
+            send(
+                events,
+                Event { input: Option.None, got: Option.Some(check(tool, cmd, folder, path, text)) }
+            );
+        });
+    } else if (w.purpose == "fix") {
+        if (failed) {
+            return;
+        }
+        let text = json.get_string(result, "text").unwrap_or("");
+        let cmd = st.ruff;
+        let folder = st.folder;
+        let path = w.path;
+        let events = st.events;
+        let _f = spawn(fn() -> unit {
+            send(
+                events,
+                Event { input: Option.None, got: Option.Some(fix(cmd, folder, path, text)) }
+            );
+        });
+    }
+}
+
+fn came_back(st: State, got: Got) -> unit {
+    if (got.tool == "ruff-fix") {
+        fixed(st, got);
+        return;
+    }
+    st.running.remove(got.path);
+    if (got.missing) {
+        st.missing.insert(got.tool, true);
+        say_once(st, got.error);
+        return;
+    }
+    if (got.error != "") {
+        say_once(st, got.error);
+    }
+    // A file closed while it was being checked has nothing said about it.
+    if (st.checked.get(got.path).is_some()) {
+        publish(got.path, got.problems);
+    }
+    if (st.dirty.get(got.path).unwrap_or(false)) {
+        st.dirty.remove(got.path);
+        want(st, got.path, got.tool);
+    }
+}
+
+fn say_once(st: State, line: string) -> unit {
+    if (line != "" && !st.said.get(line).unwrap_or(false)) {
+        st.said.insert(line, true);
+        note(line);
+    }
+}
+
+fn publish(path: string, problems: string) -> unit {
+    tell("ray/publishDiagnostics", "{\"path\": ${quoted(path)}, \"diagnostics\": ${problems}}");
+}
+
+// --- running a linter ---
+
+// The program run with a text on its stdin: (it ran, stdout, stderr).
+fn run(cmd: [string], args: [string], folder: string, text: string) -> (bool, string, string) {
+    var all: [string] = [];
+    var i = 1;
+    while (i < cmd.len()) {
+        all.push(cmd[i]);
+        i = i + 1;
+    }
+    for a in args {
+        all.push(a);
+    }
+    var c = process.cmd(cmd[0], all)
+        .stdin(text.to_bytes())
+        .timeout_ms(TIMEOUT_MS)
+        .max_output(OUTPUT_CAP);
+    if (folder != "") {
+        c = c.dir(folder);
+    }
+    match (c.run()) {
+        Result.Ok(got) => {
+            if (got.timed_out) {
+                return (true, "", "it did not end in ${TIMEOUT_MS / 1000} s");
+            }
+            (true, from_utf8(got.stdout).unwrap_or(""), from_utf8(got.stderr).unwrap_or(""))
+        },
+        Result.Err(e) => (false, "", e),
+    }
+}
+
+fn not_there(tool: string, cmd: [string], why: string) -> string {
+    let title = if (tool == "ruff") { "Ruff" } else { "ShellCheck" };
+    let setting = if (tool == "ruff") { "lint.ruff_command" } else { "lint.shellcheck_command" };
+    "Linters: ${title} could not be run (${cmd[0]}: ${why}). Install it, or say where it is in ${setting}"
+}
+
+fn check(tool: string, cmd: [string], folder: string, path: string, text: string) -> Got {
+    let args = if (tool == "ruff") {
+        ["check", "--output-format", "json", "--stdin-filename", path, "-"]
+    } else if (path.to_lower().ends_with(".bash")) {
+        ["-f", "json1", "-s", "bash", "-"]
+    } else {
+        ["-f", "json1", "-"]
+    };
+    let ran = run(cmd, args, folder, text);
+    if (!ran.0) {
+        return Got {
+            path: path,
+            tool: tool,
+            problems: "[]",
+            count: 0,
+            missing: true,
+            error: not_there(tool, cmd, ran.2),
+            before: "",
+            fixed: Option.None
+        };
+    }
+    let parsed = match (json.parse(ran.1)) {
+        Result.Ok(v) => v,
+        Result.Err(_e) => {
+            // Not its report: a configuration it does not read, an option
+            // this version does not know.
+            let why = last_line(if (ran.2.trim() == "") { ran.1 } else { ran.2 });
+            return Got {
+                path: path,
+                tool: tool,
+                problems: "[]",
+                count: 0,
+                missing: false,
+                error: "Linters: ${cmd[0]} on ${name_of(path)}: ${if (why == "") { "it said nothing" } else { why }}",
+                before: "",
+                fixed: Option.None
+            };
+        },
+    };
+    let found = if (tool == "ruff") { ruff_problems(parsed) } else { shellcheck_problems(parsed) };
+    Got {
+        path: path,
+        tool: tool,
+        problems: json.render_arr(found.0),
+        count: found.1,
+        missing: false,
+        error: "",
+        before: "",
+        fixed: Option.None
+    }
+}
+
+fn last_line(text: string) -> string {
+    var last = "";
+    for line in text.split("\n") {
+        if (line.trim() != "") {
+            last = line.trim();
+        }
+    }
+    last
+}
+
+// A problem from a linter's 1-based place; one with no width takes the
+// character it points at.
+fn problem(
+    line: int,
+    column: int,
+    end_line: int,
+    end_column: int,
+    severity: int,
+    message: string,
+    source: string
+) -> json.Obj {
+    let l0 = if (line > 0) { line - 1 } else { 0 };
+    let c0 = if (column > 0) { column - 1 } else { 0 };
+    var l1 = if (end_line > 0) { end_line - 1 } else { l0 };
+    var c1 = if (end_column > 0) { end_column - 1 } else { c0 };
+    if (l1 < l0 || (l1 == l0 && c1 <= c0)) {
+        l1 = l0;
+        c1 = c0 + 1;
+    }
+    json.obj()
+        .field("range", json.obj()
+        .field("start", json.obj().field("line", l0).field("character", c0))
+        .field("end", json.obj().field("line", l1).field("character", c1)))
+        .field("severity", severity)
+        .field("message", message)
+        .field("source", source)
+}
+
+// ShellCheck's json1: {"comments": [{line, endLine, column, endColumn,
+// level, code, message}]}, a tab counted as one character.
+pub fn shellcheck_problems(report: json.Json) -> (json.Arr, int) {
+    var out = json.arr();
+    var count = 0;
+    for c in json.get_array(report, "comments").unwrap_or([]) {
+        if (count == MAX_PROBLEMS) {
+            break;
+        }
+        let level = json.get_string(c, "level").unwrap_or("");
+        let severity = if (level == "error") {
+            1
+        } else if (level == "warning") {
+            2
+        } else if (level == "info") {
+            3
+        } else {
+            4
+        };
+        out = out.item(
+            problem(
+                json.get_int(c, "line").unwrap_or(1),
+                json.get_int(c, "column").unwrap_or(1),
+                json.get_int(c, "endLine").unwrap_or(0),
+                json.get_int(c, "endColumn").unwrap_or(0),
+                severity,
+                "SC${json.get_int(c, "code").unwrap_or(0)}: ${json.get_string(c, "message").unwrap_or("")}",
+                "shellcheck"
+            )
+        );
+        count = count + 1;
+    }
+    (out, count)
+}
+
+// Ruff's JSON: [{code, message, location: {row, column}, end_location,
+// severity}]. What does not parse is an error; a rule broken, a warning.
+pub fn ruff_problems(report: json.Json) -> (json.Arr, int) {
+    var out = json.arr();
+    var count = 0;
+    for d in json.as_array(report).unwrap_or([]) {
+        if (count == MAX_PROBLEMS) {
+            break;
+        }
+        let from = json.member(d, "location").unwrap_or(json.Json.JNull);
+        let to = json.member(d, "end_location").unwrap_or(json.Json.JNull);
+        let code = json.get_string(d, "code").unwrap_or("");
+        let syntax = code == "" || code == "invalid-syntax" || code == "E999";
+        let message = json.get_string(d, "message").unwrap_or("");
+        out = out.item(
+            problem(
+                json.get_int(from, "row").unwrap_or(1),
+                json.get_int(from, "column").unwrap_or(1),
+                json.get_int(to, "row").unwrap_or(0),
+                json.get_int(to, "column").unwrap_or(0),
+                if (syntax) { 1 } else { 2 },
+                if (syntax) { message } else { "${code}: ${message}" },
+                "ruff"
+            )
+        );
+        count = count + 1;
+    }
+    (out, count)
+}
+
+// --- Ruff's fixes ---
+
+fn fix(cmd: [string], folder: string, path: string, text: string) -> Got {
+    let ran = run(cmd, ["check", "--fix", "--quiet", "--stdin-filename", path, "-"], folder, text);
+    let none: Option<string> = Option.None;
+    if (!ran.0) {
+        return Got {
+            path: path,
+            tool: "ruff-fix",
+            problems: "[]",
+            count: 0,
+            missing: true,
+            error: not_there("ruff", cmd, ran.2),
+            before: text,
+            fixed: none
+        };
+    }
+    // With a text on stdin, Ruff writes the fixed text to stdout. Nothing
+    // there for a text that had some: it did not get that far.
+    if (ran.1 == "" && text != "") {
+        return Got {
+            path: path,
+            tool: "ruff-fix",
+            problems: "[]",
+            count: 0,
+            missing: false,
+            error: "Ruff: ${name_of(path)} was not fixed: ${last_line(ran.2)}",
+            before: text,
+            fixed: none
+        };
+    }
+    Got {
+        path: path,
+        tool: "ruff-fix",
+        problems: "[]",
+        count: 0,
+        missing: false,
+        error: "",
+        before: text,
+        fixed: Option.Some(ran.1)
+    }
+}
+
+fn fixed(st: State, got: Got) -> unit {
+    let before = got.before;
+    let after = match (got.fixed) {
+        Option.Some(text) => text,
+        Option.None => {
+            note(got.error);
+            return;
+        },
+    };
+    if (after == before) {
+        note("Ruff: nothing to fix in ${name_of(got.path)}");
+        return;
+    }
+    // The whole text for the new one: to the end of its last line.
+    let lines = before.split("\n");
+    let last = lines.len() - 1;
+    let range = json.obj()
+        .field("start", json.obj().field("line", 0).field("character", 0))
+        .field("end", json.obj().field("line", last).field("character", utf16_len(lines[last])));
+    ask(
+        st,
+        "ray/applyEdits",
+        json.obj()
+            .field("edits", json.arr()
+            .item(json.obj().field("path", got.path).field("range", range).field("text", after)))
+            .render(),
+        Waiting { purpose: "fix-applied", path: got.path, tool: "ruff", text: "" }
+    );
+    note("Ruff: fixed what it safely could in ${name_of(got.path)}");
+}
+
+// A line's length as the editor counts it, in UTF-16 units.
+fn utf16_len(line: string) -> int {
+    let b = line.to_bytes();
+    var count = 0;
+    var i = 0;
+    while (i < b.len()) {
+        if (b[i] < 128 || b[i] >= 192) {
+            count = count + if (b[i] >= 240) { 2 } else { 1 };
+        }
+        i = i + 1;
+    }
+    count
+}
+
+// --- the wire ---
+
+fn ask(st: State, method: string, params: string, w: Waiting) -> unit {
+    let id = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(id, w);
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": ${quoted(method)}, \"params\": ${params}}"
+    );
+}
+
+fn note(text: string) -> unit {
+    tell("ray/showMessage", json.obj().field("message", text).render());
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}

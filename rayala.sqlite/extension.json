@@ -1,0 +1,89 @@
+{
+    "id": "rayala.sqlite",
+    "name": "SQLite",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "An example service in raylang: opens the project's SQLite databases in a table sheet, runs read-only queries, and gives the agent their schema.",
+    "engines": { "ray-sublime": "^0.1.0" },
+    "activation": [
+        "onCommand:sqlite.browse",
+        "onCommand:sqlite.query",
+        "onTool:sqlite_schema",
+        "onTool:sqlite_query",
+        "onMention:@sqlite",
+        "onSheet:sqlite.database",
+        "onPanel:sqlite.schema",
+        "onCommand:sqlite.chart"
+    ],
+    "events": ["settings"],
+    "permissions": ["process", "files"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/sqlite"],
+            "macos-x86_64": ["bin/macos-x86_64/sqlite"],
+            "linux-x86_64": ["bin/linux-x86_64/sqlite"],
+            "linux-aarch64": ["bin/linux-aarch64/sqlite"],
+            "windows-x86_64": ["bin/windows-x86_64/sqlite.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/sqlite.exe"]
+        },
+        "dev": ["ray", "run", "server/sqlite.ray"]
+    },
+    "contributes": {
+        "sheets": [
+            {
+                "id": "sqlite.database",
+                "title": "SQLite Database",
+                "kind": "table",
+                "files": ["*.db", "*.sqlite", "*.sqlite3", "*.db3"]
+            },
+            { "id": "sqlite.query_sheet", "title": "SQL", "kind": "query", "language": "sql" },
+            { "id": "sqlite.chart", "title": "Chart", "kind": "web", "html": "ui/chart.html" }
+        ],
+        "panels": [{ "id": "sqlite.schema", "title": "SQLite", "kind": "tree" }],
+        "commands": [
+            { "id": "sqlite.browse", "title": "SQLite: Browse Database…", "run": "service" },
+            { "id": "sqlite.open_table", "title": "SQLite: Open Table…", "run": "service" },
+            { "id": "sqlite.column_info", "title": "SQLite: Column Info", "run": "service" },
+            { "id": "sqlite.chart", "title": "SQLite: Chart…", "run": "service" },
+            { "id": "sqlite.query", "title": "SQLite: Run Query…", "run": "service" }
+        ],
+        "menus": {
+            "file_context": [{ "command": "sqlite.browse", "files": ["*.db", "*.sqlite", "*.sqlite3", "*.db3"] }]
+        },
+        "settings": {
+            "sqlite.row_limit": {
+                "type": "integer",
+                "default": 100,
+                "description": "How many rows a table or a query shows at most."
+            }
+        },
+        "tools": [
+            {
+                "name": "sqlite_schema",
+                "description": "The tables of a SQLite database of the project, with their columns, types and row counts.",
+                "read_only": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "database": { "type": "string", "description": "The database file, relative to the project" } },
+                    "required": ["database"]
+                }
+            },
+            {
+                "name": "sqlite_query",
+                "description": "Runs one read-only SQL statement (SELECT, WITH, PRAGMA) on a SQLite database of the project and answers with the rows as a table.",
+                "read_only": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "database": { "type": "string", "description": "The database file, relative to the project" },
+                        "sql": { "type": "string", "description": "One statement; nothing it does can write" }
+                    },
+                    "required": ["database", "sql"]
+                }
+            }
+        ],
+        "mentions": [
+            { "name": "sqlite", "note": "the schema of the project's SQLite databases", "dynamic": true }
+        ]
+    }
+}

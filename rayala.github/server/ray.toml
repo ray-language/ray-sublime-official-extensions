@@ -1,0 +1,9 @@
+# The GitHub service is a project of its own: it needs the net package (an
+# HTTPS client), which the editor does not.
+[package]
+name = "rayala-github"
+version = "0.1.0"
+raylang = "1.27.131"
+
+[dependencies]
+net = "^0.18.2"

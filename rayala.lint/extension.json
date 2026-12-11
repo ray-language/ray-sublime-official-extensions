@@ -1,0 +1,53 @@
+{
+    "id": "rayala.lint",
+    "name": "Linters: ShellCheck & Ruff",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "Shell scripts checked by ShellCheck and Python files by Ruff as you type: what they find is underlined and listed with the file's problems. Ruff's safe fixes applied on command. The linters themselves are yours to install.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": [
+        "onLanguage:shellscript",
+        "onLanguage:python",
+        "onCommand:lint.check",
+        "onCommand:lint.ruff_fix"
+    ],
+    "events": ["open", "save", "change", "close", "selection", "settings"],
+    "permissions": ["process"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/lint"],
+            "macos-x86_64": ["bin/macos-x86_64/lint"],
+            "linux-x86_64": ["bin/linux-x86_64/lint"],
+            "linux-aarch64": ["bin/linux-aarch64/lint"],
+            "windows-x86_64": ["bin/windows-x86_64/lint.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/lint.exe"]
+        },
+        "dev": ["ray", "run", "server/lint.ray"]
+    },
+    "contributes": {
+        "commands": [
+            { "id": "lint.check", "title": "Linters: Check This File", "run": "service" },
+            { "id": "lint.ruff_fix", "title": "Ruff: Apply the Safe Fixes", "run": "service" }
+        ],
+        "menus": {
+            "editor_context": [{ "command": "lint.ruff_fix", "files": ["*.py", "*.pyi"] }]
+        },
+        "settings": {
+            "lint.on_change": {
+                "type": "boolean",
+                "default": true,
+                "description": "Check a file a moment after each change. Off: only when it is opened and saved."
+            },
+            "lint.shellcheck_command": {
+                "type": "string",
+                "default": "shellcheck",
+                "description": "The ShellCheck program, and arguments to put before every other, separated by spaces."
+            },
+            "lint.ruff_command": {
+                "type": "string",
+                "default": "ruff",
+                "description": "The Ruff program, and arguments to put before every other, separated by spaces: ruff, uvx ruff, .venv/bin/ruff."
+            }
+        }
+    }
+}

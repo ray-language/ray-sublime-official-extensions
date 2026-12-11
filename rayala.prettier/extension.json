@@ -1,0 +1,25 @@
+{
+    "id": "rayala.prettier",
+    "name": "Prettier",
+    "version": "0.1.0",
+    "description": "Formats JavaScript, TypeScript, CSS, HTML, JSON, YAML, Markdown and GraphQL with Prettier, the project's own when it has one.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "permissions": ["process"],
+    "contributes": {
+        "formatters": [
+            {
+                "files": [
+                    "*.js", "*.jsx", "*.mjs", "*.cjs",
+                    "*.ts", "*.tsx", "*.mts", "*.cts",
+                    "*.css", "*.scss", "*.less",
+                    "*.html", "*.vue",
+                    "*.json", "*.json5",
+                    "*.yaml", "*.yml",
+                    "*.md", "*.markdown",
+                    "*.graphql", "*.gql"
+                ],
+                "command": ["npx", "--no-install", "prettier", "--stdin-filepath", "${file}"]
+            }
+        ]
+    }
+}

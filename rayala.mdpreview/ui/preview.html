@@ -1,0 +1,519 @@
+<!--
+  rayala.mdpreview's page: a Markdown document drawn, with diagrams
+  (```mermaid) and formulas ($…$, $$…$$, ```math). It runs in a frame that
+  cannot reach the network, the window or the disk: the service hands it
+  the text, the engines' source and the pictures.
+
+    to the service     {type: "ready"}                    the frame is up
+                       {type: "need", engine, ask}        a document needs Mermaid or
+                                                          KaTeX (ask: the reader pressed
+                                                          Download after saying no)
+                       {type: "picture", src}             a picture of the disk
+                       {type: "link", href}               a link was clicked
+    from the service   {type: "doc", name, text}          what to draw
+                       {type: "engine", name, source}     an engine's source, to run here
+                       {type: "no-engine", name, why}     it is not to be had
+                       {type: "picture", src, data}       a picture as a data: URL ("" for none)
+                       {type: "error", message}
+
+  The Markdown is read here, by this file's own reader: headings, emphasis,
+  code, lists (nested, with tasks), quotes, tables, links, pictures, rules.
+  Everything is built with text nodes: HTML in the document is shown as
+  text, never run. An engine's output is the one thing set as markup: both
+  are told to trust nothing in the document (Mermaid's strict level,
+  KaTeX's default).
+-->
+<style>
+  body { padding: 18px 28px 60px; font-size: 14px; line-height: 1.6; max-width: 860px; }
+  h1, h2, h3, h4, h5, h6 { color: var(--fg); line-height: 1.25; margin: 1.3em 0 0.5em; font-weight: 600; }
+  h1 { font-size: 1.9em; padding-bottom: 0.25em; border-bottom: 1px solid var(--border); }
+  h2 { font-size: 1.45em; padding-bottom: 0.2em; border-bottom: 1px solid var(--border); }
+  h3 { font-size: 1.2em; } h4 { font-size: 1.05em; } h5, h6 { font-size: 0.95em; color: var(--panelhead); }
+  p, ul, ol, blockquote, pre, table, .diagram, .formula { margin: 0 0 1em; }
+  a { color: var(--accent); text-decoration: none; cursor: pointer; }
+  a:hover { text-decoration: underline; }
+  code { font-family: var(--font-mono); font-size: 0.9em; background: var(--panel); padding: 0.1em 0.35em; border-radius: 3px; }
+  pre { background: var(--panel); padding: 10px 12px; border-radius: 4px; overflow-x: auto; }
+  pre code { background: none; padding: 0; font-size: 12.5px; line-height: 1.5; }
+  blockquote { border-left: 3px solid var(--border); padding: 0 0 0 14px; color: var(--panelhead); }
+  blockquote > :last-child { margin-bottom: 0; }
+  ul, ol { padding-left: 1.8em; }
+  li > ul, li > ol { margin-bottom: 0; }
+  li.task { list-style: none; margin-left: -1.4em; }
+  li.task input { margin: 0 0.5em 0 0; vertical-align: -1px; }
+  hr { border: none; border-top: 1px solid var(--border); margin: 1.6em 0; }
+  table { border-collapse: collapse; display: block; overflow-x: auto; }
+  th, td { border: 1px solid var(--border); padding: 5px 11px; }
+  th { background: var(--panel); font-weight: 600; }
+  img { max-width: 100%; }
+  .picture-missing { color: var(--panelhead); font-style: italic; border: 1px dashed var(--border); padding: 1px 6px; border-radius: 3px; }
+  .diagram { text-align: center; overflow-x: auto; }
+  .diagram svg { max-width: 100%; height: auto; }
+  .formula { text-align: center; overflow-x: auto; font-size: 1.15em; }
+  .waiting { color: var(--panelhead); font-size: 12px; margin: -0.6em 0 1em; }
+  .waiting button { font: inherit; margin-left: 8px; }
+  .bad { color: var(--danger); font-size: 12px; margin: -0.6em 0 1em; white-space: pre-wrap; }
+  .empty { color: var(--panelhead); font-style: italic; }
+  del { color: var(--panelhead); }
+</style>
+<body>
+  <div id="root"><p class="empty">Reading…</p></div>
+<script>
+  const root = document.getElementById("root");
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  // --- the engines ---
+
+  // Each: "" (not asked for yet), "asked", "ready" or "missing" (with why).
+  const engines = { mermaid: { state: "", why: "" }, katex: { state: "", why: "" } };
+  // What an engine drew, by its source: a document redrawn as it is typed
+  // does not draw again what has not changed.
+  const drawn = new Map();
+  let diagramCount = 0;
+
+  function need(name, ask) {
+    const e = engines[name];
+    if (e.state === "ready" || e.state === "asked") return;
+    if (e.state === "missing" && !ask) return;
+    e.state = "asked";
+    ray.post({ type: "need", engine: name, ask: !!ask });
+  }
+
+  function dark() {
+    const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(getComputedStyle(document.body).backgroundColor);
+    return m ? (0.299 * m[1] + 0.587 * m[2] + 0.114 * m[3]) < 128 : false;
+  }
+
+  // An engine's source, run in this frame; nothing it could fetch is
+  // reachable from here.
+  function install(name, source) {
+    const script = document.createElement("script");
+    script.textContent = source;
+    document.head.appendChild(script);
+    if (name === "mermaid" && window.mermaid) {
+      window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: dark() ? "dark" : "default" });
+    }
+    engines[name].state = window[name] ? "ready" : "missing";
+    if (!window[name]) engines[name].why = "its source did not run";
+  }
+
+  // The line under a block an engine is to draw: that it is waited for, or
+  // why it is not there, with a way to ask again.
+  function waitingNote(name) {
+    const e = engines[name];
+    const title = name === "mermaid" ? "Mermaid" : "KaTeX";
+    const note = el("div", "waiting");
+    if (e.state === "missing") {
+      note.textContent = title + " is " + (e.why || "not downloaded") + ".";
+      const again = el("button", "", "Download");
+      again.addEventListener("click", () => { need(name, true); render(); });
+      note.appendChild(again);
+    } else {
+      note.textContent = "Waiting for " + title + "…";
+    }
+    return note;
+  }
+
+  function diagram(code) {
+    const box = el("div", "diagram");
+    const key = "mermaid\u0001" + code;
+    if (drawn.has(key)) { box.innerHTML = drawn.get(key); return box; }
+    if (engines.mermaid.state !== "ready") {
+      need("mermaid");
+      const wrap = document.createDocumentFragment();
+      wrap.appendChild(codeBlock(code, "mermaid"));
+      wrap.appendChild(waitingNote("mermaid"));
+      return wrap;
+    }
+    box.appendChild(codeBlock(code, "mermaid"));
+    const id = "diagram-" + (++diagramCount);
+    window.mermaid.render(id, code).then((out) => {
+      drawn.set(key, out.svg);
+      box.innerHTML = out.svg;
+    }).catch((e) => {
+      // Mermaid leaves what it was drawing behind when it fails.
+      const stray = document.getElementById("d" + id) || document.getElementById(id);
+      if (stray && !box.contains(stray)) stray.remove();
+      box.after(el("div", "bad", String(e && e.message || e).split("\n").slice(0, 4).join("\n")));
+    });
+    return box;
+  }
+
+  function formula(tex, display) {
+    const key = "katex\u0001" + (display ? "d" : "i") + tex;
+    const box = el(display ? "div" : "span", display ? "formula" : "");
+    if (drawn.has(key)) { box.innerHTML = drawn.get(key); return box; }
+    if (engines.katex.state !== "ready") {
+      need("katex");
+      box.className = "";
+      box.appendChild(el("code", "", display ? "$$" + tex + "$$" : "$" + tex + "$"));
+      if (display) {
+        const wrap = document.createDocumentFragment();
+        const pre = el("pre");
+        pre.appendChild(el("code", "", tex));
+        wrap.appendChild(pre);
+        wrap.appendChild(waitingNote("katex"));
+        return wrap;
+      }
+      return box;
+    }
+    try {
+      // MathML, which the frame draws by itself: no fonts or styles to fetch.
+      const html = window.katex.renderToString(tex, { displayMode: display, output: "mathml", throwOnError: false });
+      drawn.set(key, html);
+      box.innerHTML = html;
+    } catch (e) {
+      box.appendChild(el("code", "", tex));
+    }
+    return box;
+  }
+
+  // --- pictures ---
+
+  // src -> a data: URL, "" for one that is not to be had, undefined while asked.
+  const pictures = new Map();
+
+  function picture(alt, src) {
+    if (/^data:image\//i.test(src)) {
+      const img = el("img");
+      img.src = src;
+      img.alt = alt;
+      return img;
+    }
+    if (!pictures.has(src) && !/^[a-z][a-z0-9+.-]*:/i.test(src)) {
+      pictures.set(src, undefined);
+      ray.post({ type: "picture", src });
+    }
+    const data = pictures.get(src);
+    if (data) {
+      const img = el("img");
+      img.src = data;
+      img.alt = alt;
+      img.title = src;
+      return img;
+    }
+    // One of the network is not fetched: the frame reaches nothing.
+    return el("span", "picture-missing", (alt || "picture") + " (" + src + ")");
+  }
+
+  // --- inline text ---
+
+  function inline(parent, text) {
+    let plain = "";
+    function flush() {
+      if (plain) parent.appendChild(document.createTextNode(plain));
+      plain = "";
+    }
+    let i = 0;
+    while (i < text.length) {
+      const c = text[i];
+      const rest = text.slice(i);
+      let m;
+      if (c === "\\" && i + 1 < text.length && /[\\`*_{}\[\]()#+\-.!|~$<>]/.test(text[i + 1])) {
+        plain += text[i + 1];
+        i += 2;
+      } else if (c === "`" && (m = /^(`+)([\s\S]*?[^`])\1(?!`)/.exec(rest))) {
+        flush();
+        parent.appendChild(el("code", "", m[2].replace(/^ (.*) $/, "$1")));
+        i += m[0].length;
+      } else if (c === "$" && (m = /^\$\$([^$]+)\$\$/.exec(rest))) {
+        flush();
+        parent.appendChild(formula(m[1].trim(), false));
+        i += m[0].length;
+      } else if (c === "$" && (m = /^\$([^\s$](?:[^$]*[^\s$])?)\$(?![0-9])/.exec(rest))) {
+        flush();
+        parent.appendChild(formula(m[1], false));
+        i += m[0].length;
+      } else if (c === "!" && (m = /^!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/.exec(rest))) {
+        flush();
+        parent.appendChild(picture(m[1], m[2]));
+        i += m[0].length;
+      } else if (c === "[" && (m = /^\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/.exec(rest))) {
+        flush();
+        parent.appendChild(link(m[1], m[2]));
+        i += m[0].length;
+      } else if (c === "<" && (m = /^<((?:https?:\/\/|mailto:)[^>\s]+)>/.exec(rest))) {
+        flush();
+        parent.appendChild(link(m[1], m[1], true));
+        i += m[0].length;
+      } else if ((c === "*" || c === "_") && (m = (c === "*" ? /^\*\*(?=\S)([\s\S]*?\S)\*\*/ : /^__(?=\S)([\s\S]*?\S)__(?!\w)/).exec(rest))
+                 && (c === "*" || i === 0 || !/\w/.test(text[i - 1]))) {
+        flush();
+        inline(parent.appendChild(el("strong")), m[1]);
+        i += m[0].length;
+      } else if ((c === "*" || c === "_") && (m = (c === "*" ? /^\*(?=\S)([^*]*?\S)\*(?!\*)/ : /^_(?=\S)([^_]*?\S)_(?!\w)/).exec(rest))
+                 && (c === "*" || i === 0 || !/\w/.test(text[i - 1]))) {
+        flush();
+        inline(parent.appendChild(el("em")), m[1]);
+        i += m[0].length;
+      } else if (c === "~" && (m = /^~~(?=\S)([\s\S]*?\S)~~/.exec(rest))) {
+        flush();
+        inline(parent.appendChild(el("del")), m[1]);
+        i += m[0].length;
+      } else if (c === " " && (m = /^ {2,}\n/.exec(rest))) {
+        flush();
+        parent.appendChild(el("br"));
+        i += m[0].length;
+      } else {
+        plain += c;
+        i += 1;
+      }
+    }
+    flush();
+  }
+
+  function link(label, href, bare) {
+    const a = el("a");
+    a.title = href;
+    if (bare) a.textContent = label; else inline(a, label);
+    a.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      if (href.startsWith("#")) {
+        const target = document.getElementById(href.slice(1));
+        if (target) target.scrollIntoView();
+      } else {
+        ray.post({ type: "link", href });
+      }
+    });
+    return a;
+  }
+
+  // --- blocks ---
+
+  function codeBlock(code, language) {
+    const pre = el("pre");
+    const inner = el("code", "", code);
+    if (language) inner.dataset.language = language;
+    pre.appendChild(inner);
+    return pre;
+  }
+
+  function indentOf(line) {
+    return /^ */.exec(line.replace(/\t/g, "    "))[0].length;
+  }
+
+  const LIST_ITEM = /^( *)([-*+]|\d{1,9}[.)])( +|$)(.*)$/;
+  const RULE = /^ {0,3}([-*_])( *\1){2,} *$/;
+  const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)[^`]*$/;
+
+  function startsBlock(line) {
+    return /^ {0,3}#{1,6}( |$)/.test(line) || FENCE.test(line) || /^ {0,3}>/.test(line)
+      || RULE.test(line) || LIST_ITEM.test(line) || /^ {0,3}\$\$/.test(line);
+  }
+
+  function slug(text, used) {
+    let base = text.toLowerCase().trim().replace(/[^\p{L}\p{N}\s-]/gu, "").replace(/\s+/g, "-");
+    let id = base, n = 1;
+    while (used.has(id)) id = base + "-" + n++;
+    used.add(id);
+    return id;
+  }
+
+  function cells(line) {
+    let text = line.trim();
+    if (text.startsWith("|")) text = text.slice(1);
+    if (text.endsWith("|") && !text.endsWith("\\|")) text = text.slice(0, -1);
+    return text.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+  }
+
+  function blocks(parent, lines, used) {
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      let m;
+      if (!line.trim()) { i++; continue; }
+      if ((m = FENCE.exec(line))) {
+        const mark = m[1], language = m[2].toLowerCase();
+        const body = [];
+        i++;
+        while (i < lines.length && !new RegExp("^ {0,3}" + mark[0] + "{" + mark.length + ",}\\s*$").test(lines[i])) body.push(lines[i++]);
+        i++;
+        const code = body.join("\n");
+        if (language === "mermaid") parent.appendChild(diagram(code));
+        else if (language === "math") parent.appendChild(formula(code.trim(), true));
+        else parent.appendChild(codeBlock(code, language));
+        continue;
+      }
+      if (/^ {0,3}\$\$/.test(line)) {
+        // $$ … $$ on one line, or over several.
+        let text = line.trim().slice(2);
+        const body = [];
+        if (text.endsWith("$$") && text.length >= 2) {
+          body.push(text.slice(0, -2));
+          i++;
+        } else {
+          if (text) body.push(text);
+          i++;
+          while (i < lines.length && !/\$\$\s*$/.test(lines[i])) body.push(lines[i++]);
+          if (i < lines.length) body.push(lines[i++].replace(/\$\$\s*$/, ""));
+        }
+        parent.appendChild(formula(body.join("\n").trim(), true));
+        continue;
+      }
+      if ((m = /^ {0,3}(#{1,6})(?: +(.*?))?(?: +#+)? *$/.exec(line))) {
+        const h = el("h" + m[1].length);
+        inline(h, m[2] || "");
+        h.id = slug(h.textContent, used);
+        parent.appendChild(h);
+        i++;
+        continue;
+      }
+      if (RULE.test(line)) { parent.appendChild(el("hr")); i++; continue; }
+      if (/^ {0,3}>/.test(line)) {
+        const body = [];
+        while (i < lines.length && (/^ {0,3}>/.test(lines[i]) || (lines[i].trim() && body.length && !startsBlock(lines[i])))) {
+          body.push(lines[i++].replace(/^ {0,3}> ?/, ""));
+        }
+        blocks(parent.appendChild(el("blockquote")), body, used);
+        continue;
+      }
+      if ((m = LIST_ITEM.exec(line)) && m[1].length <= 3) {
+        i = list(parent, lines, i, used);
+        continue;
+      }
+      if (i + 1 < lines.length && line.includes("|") && /^ *\|? *:?-+:? *(\| *:?-+:? *)*\|? *$/.test(lines[i + 1])) {
+        const aligns = cells(lines[i + 1]).map((c) => c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : c.startsWith(":") ? "left" : "");
+        const table = el("table");
+        const head = table.appendChild(el("thead")).appendChild(el("tr"));
+        cells(line).forEach((c, n) => { const th = el("th"); if (aligns[n]) th.style.textAlign = aligns[n]; inline(th, c); head.appendChild(th); });
+        const body = table.appendChild(el("tbody"));
+        i += 2;
+        while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+          const tr = body.appendChild(el("tr"));
+          const row = cells(lines[i++]);
+          for (let n = 0; n < aligns.length; n++) { const td = el("td"); if (aligns[n]) td.style.textAlign = aligns[n]; inline(td, row[n] || ""); tr.appendChild(td); }
+        }
+        parent.appendChild(table);
+        continue;
+      }
+      if (indentOf(line) >= 4) {
+        const body = [];
+        while (i < lines.length && (indentOf(lines[i]) >= 4 || !lines[i].trim())) body.push(lines[i++].replace(/^( {4}|\t)/, ""));
+        while (body.length && !body[body.length - 1].trim()) body.pop();
+        parent.appendChild(codeBlock(body.join("\n"), ""));
+        continue;
+      }
+      // A paragraph: up to a blank line or the start of another block. One
+      // underlined with = or - is a heading.
+      const body = [line.trim()];
+      i++;
+      let heading = 0;
+      while (i < lines.length && lines[i].trim()) {
+        if (/^ {0,3}=+ *$/.test(lines[i])) { heading = 1; i++; break; }
+        if (/^ {0,3}-+ *$/.test(lines[i])) { heading = 2; i++; break; }
+        if (startsBlock(lines[i])) break;
+        body.push(lines[i++].replace(/^ +/, ""));
+      }
+      const p = el(heading ? "h" + heading : "p");
+      inline(p, body.join("\n"));
+      if (heading) p.id = slug(p.textContent, used);
+      parent.appendChild(p);
+    }
+  }
+
+  // A list from lines[i] on; where it ends. An item's later lines belong to
+  // it while they are blank or as far in as its text.
+  function list(parent, lines, i, used) {
+    const first = LIST_ITEM.exec(lines[i]);
+    const ordered = /\d/.test(first[2]);
+    const node = el(ordered ? "ol" : "ul");
+    if (ordered && parseInt(first[2], 10) !== 1) node.start = parseInt(first[2], 10);
+    const base = first[1].length;
+    while (i < lines.length) {
+      const m = LIST_ITEM.exec(lines[i]);
+      if (!m || m[1].length !== base || /\d/.test(m[2]) !== ordered || RULE.test(lines[i])) break;
+      const inner = base + m[2].length + Math.min(Math.max(m[3].length, 1), 4);
+      const body = [m[4]];
+      i++;
+      while (i < lines.length) {
+        if (!lines[i].trim()) {
+          // A blank line stays in the item only when what follows is in it too.
+          let next = i + 1;
+          while (next < lines.length && !lines[next].trim()) next++;
+          if (next < lines.length && indentOf(lines[next]) >= inner) { body.push(""); i++; continue; }
+          break;
+        }
+        if (indentOf(lines[i]) >= inner) body.push(lines[i++].replace(/\t/g, "    ").slice(inner));
+        else if (!LIST_ITEM.test(lines[i]) && !startsBlock(lines[i])) body.push(lines[i++].trim());
+        else break;
+      }
+      const li = el("li");
+      const task = /^\[([ xX])\] +/.exec(body[0]);
+      if (task) {
+        body[0] = body[0].slice(task[0].length);
+        li.className = "task";
+        const box = el("input");
+        box.type = "checkbox";
+        box.disabled = true;
+        box.checked = task[1] !== " ";
+        li.appendChild(box);
+      }
+      const holder = document.createDocumentFragment();
+      blocks(holder, body, used);
+      // An item of one paragraph is its words, without the paragraph.
+      if (holder.childNodes.length >= 1 && holder.firstChild.nodeName === "P" && !body.includes("")) {
+        const p = holder.firstChild;
+        while (p.firstChild) li.appendChild(p.firstChild);
+        p.remove();
+      }
+      li.appendChild(holder);
+      node.appendChild(li);
+      while (i < lines.length && !lines[i].trim()) {
+        let next = i + 1;
+        while (next < lines.length && !lines[next].trim()) next++;
+        const follows = next < lines.length ? LIST_ITEM.exec(lines[next]) : null;
+        if (follows && follows[1].length === base) i = next; else break;
+      }
+    }
+    parent.appendChild(node);
+    return i;
+  }
+
+  // --- the document ---
+
+  let doc = null;
+
+  function render() {
+    if (!doc) return;
+    const at = document.documentElement.scrollTop;
+    const holder = document.createDocumentFragment();
+    let text = doc.text.replace(/\r\n?/g, "\n");
+    // Front matter is the file's, not the document's.
+    const front = /^---\n[\s\S]*?\n(---|\.\.\.)\n/.exec(text);
+    if (front) text = text.slice(front[0].length);
+    blocks(holder, text.split("\n"), new Set());
+    root.textContent = "";
+    if (!holder.childNodes.length) root.appendChild(el("p", "empty", doc.name + " is empty."));
+    root.appendChild(holder);
+    document.documentElement.scrollTop = at;
+  }
+
+  ray.onMessage((m) => {
+    if (!m) return;
+    if (m.type === "doc") {
+      doc = m;
+      render();
+    } else if (m.type === "engine") {
+      install(m.name, m.source);
+      render();
+    } else if (m.type === "no-engine") {
+      engines[m.name].state = "missing";
+      engines[m.name].why = m.why || "";
+      render();
+    } else if (m.type === "picture") {
+      pictures.set(m.src, m.data || "");
+      render();
+    } else if (m.type === "error") {
+      root.textContent = "";
+      root.appendChild(el("p", "bad", m.message));
+    }
+  });
+  ray.post({ type: "ready" });
+</script>
+</body>

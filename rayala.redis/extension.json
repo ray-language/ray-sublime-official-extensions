@@ -1,0 +1,75 @@
+{
+    "id": "rayala.redis",
+    "name": "Redis Inspector",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "Browse Redis: connections kept in the keychain, the keys in a panel grouped by prefix, a key's value as a table, a console for commands (read-only by default), and reading tools for the agent.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": [
+        "onPanel:redis.keys",
+        "onSheet:redis.console",
+        "onCommand:redis.add_connection",
+        "onCommand:redis.console",
+        "onCommand:redis.remove_connection",
+        "onTool:redis_keys",
+        "onTool:redis_command"
+    ],
+    "events": ["settings"],
+    "permissions": ["process", "network"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/redis"],
+            "macos-x86_64": ["bin/macos-x86_64/redis"],
+            "linux-x86_64": ["bin/linux-x86_64/redis"],
+            "linux-aarch64": ["bin/linux-aarch64/redis"],
+            "windows-x86_64": ["bin/windows-x86_64/redis.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/redis.exe"]
+        },
+        "dev": ["ray", "run", "server/redis.ray"]
+    },
+    "contributes": {
+        "sheets": [{ "id": "redis.console", "title": "Redis", "kind": "query" }],
+        "panels": [{ "id": "redis.keys", "title": "Redis", "kind": "tree" }],
+        "commands": [
+            { "id": "redis.add_connection", "title": "Redis: Add Connection…", "run": "service" },
+            { "id": "redis.remove_connection", "title": "Redis: Remove Connection…", "run": "service" },
+            { "id": "redis.console", "title": "Redis: Open a Console…", "run": "service" },
+            { "id": "redis.refresh", "title": "Redis: Refresh", "run": "service" },
+            { "id": "redis.open", "title": "Redis: Show the Key", "run": "service" }
+        ],
+        "settings": {
+            "redis.read_only": {
+                "type": "boolean",
+                "default": true,
+                "description": "The console runs only commands that read (GET, HGETALL, SCAN, INFO…). Turn it off to run the ones that write."
+            }
+        },
+        "tools": [
+            {
+                "name": "redis_keys",
+                "description": "The keys of one of the reader's Redis connections that match a pattern (SCAN … MATCH), up to a thousand looked at.",
+                "read_only": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "connection": { "type": "string", "description": "The connection's name, as the reader added it; may be left out when there is only one" },
+                        "pattern": { "type": "string", "description": "A glob, as Redis matches them: user:*, session:?? (default *)" }
+                    }
+                }
+            },
+            {
+                "name": "redis_command",
+                "description": "Runs one reading command on one of the reader's Redis connections (GET, HGETALL, LRANGE, SMEMBERS, ZRANGE, TYPE, TTL, INFO…) and answers with its reply as a table. Commands that write are refused.",
+                "read_only": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "connection": { "type": "string", "description": "The connection's name; may be left out when there is only one" },
+                        "command": { "type": "string", "description": "The command as it would be typed in redis-cli: HGETALL user:1" }
+                    },
+                    "required": ["command"]
+                }
+            }
+        ]
+    }
+}

@@ -1,0 +1,527 @@
+// The word helper's service: an extension's own program, in raylang, built
+// with `ray build --native` (make example-extension). The editor checks
+// spelling by itself; this adds, in prose files, what it does not do:
+//
+//   ray/completion   the words of a word list that start as the one being
+//                    typed does (three letters or more), written with the
+//                    capital it was started with
+//   ray/hover        a word that is not in the list: the ones a letter away
+//                    from it
+//
+// The list is a file with a word a line (spell.word_list; the system's
+// /usr/share/dict/words when the setting is empty), or a Hunspell .dic,
+// of which the stems are taken. It is read in a fiber when the service
+// starts; what is asked meanwhile waits.
+//
+// Only the loop writes to stdout, and no fiber calls a closure made in the
+// function that spawned it (findings #584).
+
+import std/fs;
+import std/io;
+import std/json;
+
+struct State {
+    list: string,
+    events: Channel<Event>,
+    // The words, in lower case and in order, and the same as a set.
+    words: [string],
+    known: Map<string, bool>,
+    loaded: bool,
+    loading: bool,
+    error: string,
+    said: bool,
+    parked: [Parked],
+}
+
+struct Event {
+    input: Option<bytes>,
+    read: Option<Read>,
+}
+
+struct Read {
+    path: string,
+    words: [string],
+    known: Map<string, bool>,
+    error: string,
+}
+
+struct Parked {
+    id: json.Json,
+    method: string,
+    params: json.Json,
+}
+
+const SYSTEM_LIST: string = "/usr/share/dict/words";
+
+const MAX_LIST_BYTES: int = 33554432;
+
+const MAX_ITEMS: int = 30;
+
+const MAX_SUGGESTIONS: int = 6;
+
+const LETTERS: string = "abcdefghijklmnopqrstuvwxyzáéíóúüñ";
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        list: "",
+        events: Channel.new(),
+        words: [],
+        known: Map.new(),
+        loaded: false,
+        loading: false,
+        error: "",
+        said: false,
+        parked: []
+    };
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(events, Event { input: chunk, read: Option.None });
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 1000);
+        var draining = true;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    match (ev.read) {
+                        Option.Some(r) => list_read(st, r),
+                        Option.None => match (ev.input) {
+                            Option.Some(chunk) => {
+                                buf = buf + chunk;
+                            },
+                            Option.None => {
+                                running = false;
+                            },
+                        },
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "initialize") {
+        reply(id, "{\"capabilities\": {}}");
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+    } else if (method == "ray/didChangeSettings") {
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+    } else if (method == "ray/completion" || method == "ray/hover") {
+        if (st.loaded) {
+            serve(st, id, method, params);
+        } else {
+            st.parked.push(Parked { id: id, method: method, params: params });
+        }
+    } else if (method == "" || method == "ray/activate" || method == "initialized") {
+        // Nothing to do with these.
+    } else if (method == "shutdown") {
+        reply(id, "null");
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+fn take_settings(st: State, settings: json.Json) -> unit {
+    let said = json.get_string(settings, "spell.word_list").unwrap_or("").trim();
+    let list = if (said == "") { SYSTEM_LIST } else { said };
+    if (list == st.list && (st.loaded || st.loading)) {
+        return;
+    }
+    st.list = list;
+    st.loaded = false;
+    st.loading = true;
+    st.said = false;
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        send(events, Event { input: Option.None, read: Option.Some(read_list(list)) });
+    });
+}
+
+fn list_read(st: State, r: Read) -> unit {
+    // A list asked for before the setting changed again: the later one is
+    // on its way.
+    if (r.path != st.list) {
+        return;
+    }
+    st.words = r.words;
+    st.known = r.known;
+    st.error = r.error;
+    st.loaded = true;
+    st.loading = false;
+    let parked = st.parked;
+    st.parked = [];
+    for p in parked {
+        serve(st, p.id, p.method, p.params);
+    }
+}
+
+// The words of a file: one a line, a Hunspell .dic's without their flags
+// and without its first line, which counts them.
+fn read_list(path: string) -> Read {
+    var known: Map<string, bool> = Map.new();
+    let size = fs.file_size(path).unwrap_or(-1);
+    if (size < 0) {
+        return Read {
+            path: path,
+            words: [],
+            known: known,
+            error: "there is no word list at ${path}"
+        };
+    }
+    if (size > MAX_LIST_BYTES) {
+        return Read {
+            path: path,
+            words: [],
+            known: known,
+            error: "${path} is too big to be a word list"
+        };
+    }
+    let text = match (fs.read_file(path)) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            return Read {
+                path: path,
+                words: [],
+                known: known,
+                error: "${path} could not be read: ${e}"
+            };
+        },
+    };
+    var words: [string] = [];
+    let dic = path.to_lower().ends_with(".dic");
+    var first = true;
+    for raw in text.split("\n") {
+        var word = raw.trim();
+        if (dic) {
+            if (first) {
+                first = false;
+                if (parse_int(word).is_some()) {
+                    continue;
+                }
+            }
+            match (word.index_of("/")) {
+                Option.Some(slash) => {
+                    word = word.substring(0, slash);
+                },
+                Option.None => { },
+            }
+        }
+        if (word == "" || word.contains(" ") || word.contains("\t")) {
+            continue;
+        }
+        let lower = word.to_lower();
+        if (!known.contains_key(lower)) {
+            known.insert(lower, true);
+            words.push(lower);
+        }
+    }
+    Read { path: path, words: words.sort(), known: known, error: "" }
+}
+
+fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
+    if (st.error != "") {
+        if (!st.said) {
+            st.said = true;
+            tell(
+                "ray/showMessage",
+                json.obj()
+                    .field("message", "Spell Check: ${st.error} (the setting spell.word_list names one)")
+                    .render()
+            );
+        }
+        reply(id, "null");
+        return;
+    }
+    let line = json.get_string(params, "line_text").unwrap_or("");
+    let character = json.get_int(params, "character").unwrap_or(0);
+    if (method == "ray/completion") {
+        let typed = word_before(line, character);
+        var items = json.arr();
+        if (typed.len() >= 3) {
+            for word in starting_with(st.words, typed.to_lower()) {
+                let shown = like(typed, word);
+                if (shown != typed) {
+                    items = items.item(json.obj()
+                        .field("label", shown)
+                        .field("kind", "text")
+                        .field("detail", "word"));
+                }
+            }
+        }
+        reply(id, json.obj().field("items", items).render());
+        return;
+    }
+    let word = word_at(line, character);
+    if (word.len() < 3 || !plain(word) || in_list(st.known, word.to_lower())) {
+        reply(id, "null");
+        return;
+    }
+    let near = suggestions(st.known, word.to_lower());
+    var shown: [string] = [];
+    for n in near {
+        shown.push("`${like(word, n)}`");
+    }
+    let said = if (shown.len() == 0) {
+        "`${word}` is not in the word list."
+    } else {
+        "`${word}` is not in the word list. Close to it: ${shown.join(", ")}"
+    };
+    reply(id, json.obj().field("contents", said).render());
+}
+
+// --- words ---
+
+fn letter(c: string) -> bool {
+    // Past ASCII everything is taken for a letter but the dashes and
+    // quotes of U+2000 to U+206F.
+    (c >= "a" && c <= "z")
+        || (c >= "A" && c <= "Z")
+        || c == "'"
+        || (c > "\u{7f}" && !(c >= "\u{2000}" && c <= "\u{206f}"))
+}
+
+// The word that ends at `character`, as far back as it has letters.
+pub fn word_before(line: string, character: int) -> string {
+    let end = if (character > line.len()) { line.len() } else { character };
+    var start = end;
+    while (start > 0 && letter(line.substring(start - 1, start))) {
+        start = start - 1;
+    }
+    line.substring(start, end)
+}
+
+// The word `character` is in, or touches.
+pub fn word_at(line: string, character: int) -> string {
+    let at = if (character > line.len()) { line.len() } else { character };
+    var end = at;
+    while (end < line.len() && letter(line.substring(end, end + 1))) {
+        end = end + 1;
+    }
+    var start = at;
+    while (start > 0 && letter(line.substring(start - 1, start))) {
+        start = start - 1;
+    }
+    var word = line.substring(start, end);
+    // An apostrophe at either end is a quote, not part of the word.
+    while (word.starts_with("'")) {
+        word = word.substring(1, word.len());
+    }
+    while (word.ends_with("'")) {
+        word = word.substring(0, word.len() - 1);
+    }
+    word
+}
+
+// A word worth looking up: not all in capitals (an acronym).
+fn plain(word: string) -> bool {
+    word != word.to_upper() || word == word.to_lower()
+}
+
+// The list's words that start with `prefix`, the shortest first.
+pub fn starting_with(words: [string], prefix: string) -> [string] {
+    var lo = 0;
+    var hi = words.len();
+    while (lo < hi) {
+        let mid = (lo + hi) / 2;
+        if (words[mid] < prefix) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    var found: [string] = [];
+    var i = lo;
+    // Enough of them to choose the shortest from.
+    while (i < words.len() && words[i].starts_with(prefix) && found.len() < 400) {
+        found.push(words[i]);
+        i = i + 1;
+    }
+    let ordered = sort_by(found, fn(a: string, b: string) -> bool {
+        if (a.len() != b.len()) { a.len() < b.len() } else { a < b }
+    });
+    if (ordered.len() > MAX_ITEMS) { ordered.slice(0, MAX_ITEMS) } else { ordered }
+}
+
+// A word of the list written as the typed one was begun: with its capital,
+// or all in capitals.
+pub fn like(typed: string, word: string) -> string {
+    if (typed.len() > 1 && typed == typed.to_upper() && typed != typed.to_lower()) {
+        return word.to_upper();
+    }
+    let first = typed.substring(0, 1);
+    if (first != first.to_lower()) {
+        return "${word.substring(0, 1).to_upper()}${word.substring(1, word.len())}";
+    }
+    word
+}
+
+// The list's words one change away, the likeliest slips first: two
+// letters swapped, one replaced, one missing, one too many.
+pub fn suggestions(known: Map<string, bool>, word: string) -> [string] {
+    var out: [string] = [];
+    let n = word.len();
+    var i = 0;
+    while (i + 1 < n) {
+        offer(
+            known,
+            out,
+            "${word.substring(0, i)}${word.substring(i + 1, i + 2)}${word.substring(i, i + 1)}${word.substring(i + 2, n)}"
+        );
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        var l = 0;
+        while (l < LETTERS.len()) {
+            offer(
+                known,
+                out,
+                "${word.substring(0, i)}${LETTERS.substring(l, l + 1)}${word.substring(i + 1, n)}"
+            );
+            l = l + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i <= n) {
+        var l = 0;
+        while (l < LETTERS.len()) {
+            offer(
+                known,
+                out,
+                "${word.substring(0, i)}${LETTERS.substring(l, l + 1)}${word.substring(i, n)}"
+            );
+            l = l + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        offer(known, out, "${word.substring(0, i)}${word.substring(i + 1, n)}");
+        i = i + 1;
+    }
+    if (out.len() > MAX_SUGGESTIONS) { out.slice(0, MAX_SUGGESTIONS) } else { out }
+}
+
+// Whether a word is in the list, or is an everyday form of one that is: a
+// list of words seldom has their plurals and tenses (quoted, running,
+// tries), and saying those are unknown would be noise.
+pub fn in_list(known: Map<string, bool>, word: string) -> bool {
+    if (known.contains_key(word)) {
+        return true;
+    }
+    let n = word.len();
+    for ending in ["'s", "s", "es", "ed", "d", "ing", "ly", "er", "est"] {
+        if (n > ending.len() + 1 && word.ends_with(ending)) {
+            let stem = word.substring(0, n - ending.len());
+            // A bare d ends a word only after an e: quote, quoted.
+            if (ending == "d") {
+                if (stem.ends_with("e") && known.contains_key(stem)) {
+                    return true;
+                }
+                continue;
+            }
+            if (known.contains_key(stem) || known.contains_key("${stem}e")) {
+                return true;
+            }
+            // running, stopped: the letter doubled before the ending.
+            let m = stem.len();
+            if (m > 2
+                && stem.substring(m - 1, m) == stem.substring(m - 2, m - 1)
+                && known.contains_key(stem.substring(0, m - 1))) {
+                return true;
+            }
+            // tries, tried, happily: an i that was a y.
+            if (stem.ends_with("i") && known.contains_key("${stem.substring(0, m - 1)}y")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn offer(known: Map<string, bool>, out: [string], candidate: string) -> unit {
+    if (candidate.len() >= 2 && known.contains_key(candidate) && !out.contains(candidate)) {
+        out.push(candidate);
+    }
+}
+
+// --- the wire ---
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}

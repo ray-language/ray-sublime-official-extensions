@@ -1,0 +1,1455 @@
+// The JSON / YAML explorer's service: an extension's own program, in
+// raylang, built with `ray build --native` (make example-extension).
+//
+//   the panel jsontree.outline   the document the caret is in, as a tree
+//                                (ray/treeChildren); a node opens it there
+//   ray/hover                    the path of what the pointer is on
+//                                (servers[2].host), and what it is
+//   the status bar               the path at the caret; clicked, it is
+//                                shown whole, to copy (ray/showDetail)
+//
+// The text is the editor's, unsaved changes included (ray/readFile), read
+// again when the file changes. Both parsers are this file's own, because a
+// node has to know where it stands: JSON with comments and trailing commas
+// let through, and the YAML people write by hand: block mappings and
+// sequences, flow ones that fit on a line, block scalars, several
+// documents. What they cannot read is said at the top of the tree, over
+// what they could.
+
+import std/io;
+import std/json;
+
+struct State {
+    next_id: int,
+    waiting: Map<int, Waiting>,
+    // The file the panel shows, and what was read of it.
+    path: string,
+    doc: Doc,
+    loaded: bool,
+    reading: bool,
+    // It changed while it was being read: read again.
+    again: bool,
+    // Whether the caret is in it, and where.
+    active: bool,
+    line: int,
+    col: int,
+    status: string,
+    parked: [json.Json],
+}
+
+struct Waiting {
+    purpose: string,
+    path: string,
+    id: json.Json,
+    line: int,
+    col: int,
+}
+
+// A document read: its nodes in the order they stand, and the one at the
+// top (-1 for an empty one).
+pub struct Doc {
+    nodes: [Node],
+    root: int,
+    error: string,
+}
+
+// A node: its key (an item's place, for an array's), what it is, how it is
+// shown, and where it stands: from its key's first character to its
+// value's last, zero-based.
+pub struct Node {
+    parent: int,
+    key: string,
+    kind: string,
+    text: string,
+    line: int,
+    col: int,
+    end_line: int,
+    end_col: int,
+    children: [int],
+}
+
+const SEP: string = "\u{1}";
+
+const MAX_BYTES: int = 4194304;
+
+const MAX_DEPTH: int = 200;
+
+const MAX_CHILDREN: int = 1000;
+
+const TEXT_SHOWN: int = 80;
+
+const PATH_SHOWN: int = 70;
+
+const ENDINGS: [string] = [
+    ".json",
+    ".jsonc",
+    ".json5",
+    ".geojson",
+    ".webmanifest",
+    ".code-workspace",
+    ".sublime-settings",
+    ".sublime-keymap",
+    ".sublime-project",
+    ".sublime-commands",
+    ".sublime-menu",
+    ".yaml",
+    ".yml"
+];
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        next_id: 1,
+        waiting: Map.new(),
+        path: "",
+        doc: Doc { nodes: [], root: -1, error: "" },
+        loaded: false,
+        reading: false,
+        again: false,
+        active: false,
+        line: 0,
+        col: 0,
+        status: "",
+        parked: []
+    };
+    var running = true;
+    while (running) {
+        match (io.read(65536)) {
+            Option.Some(chunk) => {
+                buf = buf + chunk;
+            },
+            Option.None => {
+                running = false;
+            },
+        }
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (st.waiting.get(asked)) {
+            Option.Some(w) => {
+                st.waiting.remove(asked);
+                let failed = json.member(msg, "error").is_some();
+                answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull), failed);
+            },
+            Option.None => { },
+        }
+        return;
+    }
+    let path = json.get_string(params, "path").unwrap_or("");
+    if (method == "initialize") {
+        reply(id, "{\"capabilities\": {}}");
+    } else if (method == "ray/didChangeSelection") {
+        let start = json.member(json.member(params, "selection").unwrap_or(json.Json.JNull), "start")
+            .unwrap_or(json.Json.JNull);
+        moved(
+            st,
+            path,
+            json.get_string(params, "language").unwrap_or(""),
+            json.get_int(start, "line").unwrap_or(0),
+            json.get_int(start, "character").unwrap_or(0)
+        );
+    } else if (method == "ray/didChange" || method == "ray/didSave") {
+        if (path != "" && path == st.path) {
+            load(st);
+        }
+    } else if (method == "ray/didClose") {
+        if (path != "" && path == st.path) {
+            st.path = "";
+            st.doc = Doc { nodes: [], root: -1, error: "" };
+            st.loaded = false;
+            st.active = false;
+            show_status(st);
+            tell("ray/refreshPanel", json.obj().field("panel", "jsontree.outline").render());
+        }
+    } else if (method == "ray/treeChildren") {
+        if (st.path != "" && !st.loaded) {
+            st.parked.push(msg);
+        } else {
+            tree_asked(st, id, params);
+        }
+    } else if (method == "ray/hover") {
+        if (ours(path, "")) {
+            ask(
+                st,
+                "ray/readFile",
+                json.obj().field("path", path).render(),
+                Waiting {
+                    purpose: "hover",
+                    path: path,
+                    id: id,
+                    line: json.get_int(params, "line").unwrap_or(0),
+                    col: json.get_int(params, "character").unwrap_or(0)
+                }
+            );
+        } else {
+            reply(id, "null");
+        }
+    } else if (method == "ray/runCommand") {
+        reply(id, "null");
+        ran(
+            st,
+            json.get_string(params, "command").unwrap_or(""),
+            json.member(params, "context").unwrap_or(json.Json.JNull)
+        );
+    } else if (method == "ray/activate" || method == "initialized") {
+        // Nothing until something is asked.
+    } else if (method == "shutdown") {
+        reply(id, "null");
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+// Whether a file is one the explorer reads: by its name, or by the language
+// the editor has it in.
+pub fn ours(path: string, language: string) -> bool {
+    if (language == "json" || language == "jsonc" || language == "yaml") {
+        return true;
+    }
+    let lower = path.to_lower();
+    for ending in ENDINGS {
+        if (lower.ends_with(ending)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_yaml(path: string) -> bool {
+    let lower = path.to_lower();
+    lower.ends_with(".yaml") || lower.ends_with(".yml")
+}
+
+// The caret rested somewhere. In one of the explorer's files, the panel
+// follows it there; anywhere else the panel keeps what it had, and the
+// status bar says nothing.
+fn moved(st: State, path: string, language: string, line: int, col: int) -> unit {
+    if (!ours(path, language)) {
+        st.active = false;
+        show_status(st);
+        return;
+    }
+    st.active = true;
+    st.line = line;
+    st.col = col;
+    if (path != st.path) {
+        st.path = path;
+        st.loaded = false;
+        st.doc = Doc { nodes: [], root: -1, error: "" };
+        load(st);
+    } else if (st.loaded) {
+        show_status(st);
+    }
+}
+
+fn load(st: State) -> unit {
+    if (st.reading) {
+        st.again = true;
+        return;
+    }
+    st.reading = true;
+    ask(
+        st,
+        "ray/readFile",
+        json.obj().field("path", st.path).render(),
+        Waiting { purpose: "panel", path: st.path, id: json.Json.JNull, line: 0, col: 0 }
+    );
+}
+
+fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
+    if (w.purpose == "shown") {
+        return;
+    }
+    let text = json.get_string(result, "text").unwrap_or("");
+    if (w.purpose == "hover") {
+        if (failed) {
+            reply(w.id, "null");
+            return;
+        }
+        let doc = read(w.path, text);
+        let at = locate(doc, w.line, w.col);
+        if (at < 0 || at == doc.root) {
+            reply(w.id, "null");
+        } else {
+            reply(w.id, json.obj().field("contents", hover_of(doc, at)).render());
+        }
+        return;
+    }
+    if (w.purpose == "detail") {
+        if (failed) {
+            note("JSON Explorer: ${w.path} could not be read");
+            return;
+        }
+        let doc = read(w.path, text);
+        show_detail(doc, locate(doc, w.line, w.col));
+        return;
+    }
+    // The panel's file.
+    st.reading = false;
+    if (st.again || w.path != st.path) {
+        st.again = false;
+        if (st.path != "") {
+            load(st);
+        }
+        if (w.path != st.path) {
+            return;
+        }
+    }
+    st.doc = if (failed) {
+        Doc { nodes: [], root: -1, error: "it could not be read" }
+    } else {
+        read(w.path, text)
+    };
+    st.loaded = true;
+    let parked = st.parked;
+    st.parked = [];
+    for msg in parked {
+        tree_asked(
+            st,
+            json.member(msg, "id").unwrap_or(json.Json.JNull),
+            json.member(msg, "params").unwrap_or(json.Json.JNull)
+        );
+    }
+    tell("ray/refreshPanel", json.obj().field("panel", "jsontree.outline").render());
+    show_status(st);
+}
+
+fn read(path: string, text: string) -> Doc {
+    if (text.len() > MAX_BYTES) {
+        return Doc { nodes: [], root: -1, error: "it is over 4 MB" };
+    }
+    if (is_yaml(path)) { parse_yaml(text) } else { parse_json(text) }
+}
+
+fn ran(st: State, command: string, context: json.Json) -> unit {
+    let node = json.get_string(context, "node").unwrap_or("");
+    if (command == "jsontree.reveal") {
+        let at = find(st.doc, node);
+        if (at < 0 || st.path == "") {
+            return;
+        }
+        let n = st.doc.nodes[at];
+        let place = json.obj().field("line", n.line).field("character", n.col);
+        ask(
+            st,
+            "ray/showDocument",
+            json.obj()
+                .field("path", st.path)
+                .field("range", json.obj().field("start", place).field("end", place))
+                .render(),
+            Waiting { purpose: "shown", path: "", id: json.Json.JNull, line: 0, col: 0 }
+        );
+    } else if (command == "jsontree.path") {
+        let path = json.get_string(context, "path").unwrap_or("");
+        let start = json.member(
+            json.member(context, "selection").unwrap_or(json.Json.JNull),
+            "start"
+        );
+        if (path == "" || start.is_none()) {
+            // From the status bar: where the caret last rested.
+            if (st.active && st.loaded) {
+                show_detail(st.doc, locate(st.doc, st.line, st.col));
+            } else {
+                note("JSON Explorer: put the caret in a JSON or YAML file");
+            }
+            return;
+        }
+        let from = start.unwrap_or(json.Json.JNull);
+        ask(
+            st,
+            "ray/readFile",
+            json.obj().field("path", path).render(),
+            Waiting {
+                purpose: "detail",
+                path: path,
+                id: json.Json.JNull,
+                line: json.get_int(from, "line").unwrap_or(0),
+                col: json.get_int(from, "character").unwrap_or(0)
+            }
+        );
+    }
+}
+
+// --- what is shown ---
+
+fn tree_asked(st: State, id: json.Json, params: json.Json) -> unit {
+    reply(
+        id,
+        json.obj()
+            .field("nodes", tree_children(st, json.get_string(params, "node").unwrap_or("")))
+            .render()
+    );
+}
+
+fn tree_children(st: State, node: string) -> json.Arr {
+    var nodes = json.arr();
+    let doc = st.doc;
+    if (node == "") {
+        if (st.path == "") {
+            return nodes.item(json.obj()
+                .field("id", "none")
+                .field("label", "Put the caret in a JSON or YAML file"));
+        }
+        if (doc.error != "") {
+            nodes = nodes.item(json.obj()
+                .field("id", "error")
+                .field("label", "${name_of(st.path)}: ${doc.error}"));
+        }
+        if (doc.root < 0) {
+            if (doc.error == "") {
+                nodes = nodes.item(json.obj()
+                    .field("id", "none")
+                    .field("label", "${name_of(st.path)} is empty"));
+            }
+            return nodes;
+        }
+        if (doc.nodes[doc.root].children.len() == 0) {
+            // A document that is one value, or an empty object or array.
+            return nodes.item(json.obj()
+                .field("id", "top")
+                .field("label", name_of(st.path))
+                .field("detail", doc.nodes[doc.root].text)
+                .field("command", "jsontree.reveal"));
+        }
+    }
+    let at = find(doc, node);
+    if (at < 0) {
+        return nodes;
+    }
+    let parent = doc.nodes[at];
+    var shown = 0;
+    for c in parent.children {
+        if (shown == MAX_CHILDREN) {
+            nodes = nodes.item(json.obj()
+                .field("id", "${node}${SEP}…")
+                .field("label", "… ${parent.children.len() - shown} more"));
+            break;
+        }
+        let n = doc.nodes[c];
+        nodes = nodes.item(json.obj()
+            .field("id", "${node}${SEP}${n.key}")
+            .field("label", if (parent.kind == "array") { "[${n.key}]" } else { n.key })
+            .field("detail", detail_of(doc, n))
+            .field("expandable", n.children.len() > 0)
+            .field("command", "jsontree.reveal"));
+        shown = shown + 1;
+    }
+    nodes
+}
+
+// What stands beside a node's key: a value as it is written, how many an
+// array holds, and for an object its first plain value, which is what tells
+// the items of a list apart.
+fn detail_of(doc: Doc, n: Node) -> string {
+    if (n.kind == "object") {
+        for c in n.children {
+            let first = doc.nodes[c];
+            if (first.children.len() == 0 && first.kind != "object" && first.kind != "array") {
+                return "{${first.key}: ${first.text}${if (n.children.len() > 1) { ", …" } else { "" }}}";
+            }
+            break;
+        }
+    }
+    n.text
+}
+
+// The node a tree id names: the keys from the top, a separator before each.
+// -1 when the document no longer has it.
+pub fn find(doc: Doc, id: string) -> int {
+    if (doc.root < 0) {
+        return -1;
+    }
+    if (id == "" || id == "top") {
+        return doc.root;
+    }
+    var at = doc.root;
+    var first = true;
+    for key in id.split(SEP) {
+        if (first) {
+            // What stands before the first separator: nothing.
+            first = false;
+            continue;
+        }
+        var next = -1;
+        for c in doc.nodes[at].children {
+            if (doc.nodes[c].key == key) {
+                next = c;
+                break;
+            }
+        }
+        if (next < 0) {
+            return -1;
+        }
+        at = next;
+    }
+    at
+}
+
+// The deepest node a place is in; -1 outside the document.
+pub fn locate(doc: Doc, line: int, col: int) -> int {
+    if (doc.root < 0 || !holds(doc.nodes[doc.root], line, col)) {
+        return -1;
+    }
+    var at = doc.root;
+    var looking = true;
+    while (looking) {
+        looking = false;
+        for c in doc.nodes[at].children {
+            if (holds(doc.nodes[c], line, col)) {
+                at = c;
+                looking = true;
+                break;
+            }
+        }
+    }
+    at
+}
+
+fn holds(n: Node, line: int, col: int) -> bool {
+    let after_start = line > n.line || (line == n.line && col >= n.col);
+    let before_end = line < n.end_line || (line == n.end_line && col <= n.end_col);
+    after_start && before_end
+}
+
+// A node's path from the top: servers[2].host; a key that is not a plain
+// word in brackets and quotes.
+pub fn path_of(doc: Doc, at: int) -> string {
+    var parts: [string] = [];
+    var cur = at;
+    while (cur >= 0 && cur != doc.root) {
+        let n = doc.nodes[cur];
+        let in_array = n.parent >= 0 && doc.nodes[n.parent].kind == "array";
+        if (in_array) {
+            parts.push("[${n.key}]");
+        } else if (plain_word(n.key)) {
+            parts.push(".${n.key}");
+        } else {
+            parts.push("[${quoted(n.key)}]");
+        }
+        cur = n.parent;
+    }
+    var out = "";
+    var i = parts.len() - 1;
+    while (i >= 0) {
+        out = out + parts[i];
+        i = i - 1;
+    }
+    if (out.starts_with(".")) { out.substring(1, out.len()) } else { out }
+}
+
+fn plain_word(key: string) -> bool {
+    if (key == "") {
+        return false;
+    }
+    let b = key.to_bytes();
+    var i = 0;
+    while (i < b.len()) {
+        let c = b[i];
+        let letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 36;
+        let digit = c >= 48 && c <= 57;
+        if (!(letter || (i > 0 && (digit || c == 45)))) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn what_of(n: Node) -> string {
+    let many = n.children.len();
+    if (n.kind == "object") {
+        return "object, ${many} ${if (many == 1) { "key" } else { "keys" }}";
+    }
+    if (n.kind == "array") {
+        return "array, ${many} ${if (many == 1) { "item" } else { "items" }}";
+    }
+    n.kind
+}
+
+fn hover_of(doc: Doc, at: int) -> string {
+    "`${path_of(doc, at)}` — ${what_of(doc.nodes[at])}"
+}
+
+fn show_detail(doc: Doc, at: int) -> unit {
+    if (at < 0 || at == doc.root) {
+        note("JSON Explorer: the caret is not in a key or a value");
+        return;
+    }
+    let n = doc.nodes[at];
+    var fields = json.arr()
+        .item(json.obj().field("name", "path").field("value", path_of(doc, at)))
+        .item(json.obj().field("name", "is").field("value", what_of(n)));
+    if (n.children.len() == 0) {
+        fields = fields.item(json.obj().field("name", "value").field("value", n.text));
+    }
+    tell("ray/showDetail", json.obj().field("title", n.key).field("fields", fields).render());
+}
+
+// The path at the caret in the status bar; nothing when the caret is not in
+// one of the explorer's files, or not in a key or a value.
+fn show_status(st: State) -> unit {
+    var text = "";
+    if (st.active && st.loaded) {
+        let at = locate(st.doc, st.line, st.col);
+        if (at >= 0 && at != st.doc.root) {
+            text = path_of(st.doc, at);
+            if (text.len() > PATH_SHOWN) {
+                text = "…${text.substring(text.len() - PATH_SHOWN, text.len())}";
+            }
+        }
+    }
+    if (text == st.status) {
+        return;
+    }
+    st.status = text;
+    tell(
+        "ray/setStatus",
+        json.obj()
+            .field("text", text)
+            .field("tooltip", "The path at the caret. Click to see it whole and copy it")
+            .field("command", "jsontree.path")
+            .render()
+    );
+}
+
+fn name_of(path: string) -> string {
+    let parts = path.split("/");
+    parts[parts.len() - 1]
+}
+
+fn cut(text: string) -> string {
+    if (text.len() > TEXT_SHOWN) { "${text.substring(0, TEXT_SHOWN)}…" } else { text }
+}
+
+// --- JSON ---
+
+struct Parser {
+    src: bytes,
+    i: int,
+    line: int,
+    col: int,
+    nodes: [Node],
+    error: string,
+}
+
+// JSON with where each key and value stands. Comments and a comma before a
+// closing bracket are let through, as settings files have them. At the first
+// thing it cannot read it stops, with what it had.
+pub fn parse_json(text: string) -> Doc {
+    let p = Parser { src: text.to_bytes(), i: 0, line: 0, col: 0, nodes: [], error: "" };
+    // A byte order mark is not a character of the first line.
+    if (p.src.len() >= 3 && p.src[0] == 239 && p.src[1] == 187 && p.src[2] == 191) {
+        p.i = 3;
+    }
+    skip_space(p);
+    if (p.i >= p.src.len()) {
+        return Doc { nodes: [], root: -1, error: p.error };
+    }
+    let _root = json_value(p, -1, "", p.line, p.col, 0);
+    skip_space(p);
+    if (p.error == "" && p.i < p.src.len()) {
+        fail(p, "more text after the value");
+    }
+    Doc { nodes: p.nodes, root: if (p.nodes.len() > 0) { 0 } else { -1 }, error: p.error }
+}
+
+fn fail(p: Parser, what: string) -> unit {
+    if (p.error == "") {
+        p.error = "line ${p.line + 1}: ${what}";
+    }
+}
+
+// One byte on; the column counts as the editor does, in UTF-16 units.
+fn step(p: Parser) -> unit {
+    let b = p.src[p.i];
+    p.i = p.i + 1;
+    if (b == 10) {
+        p.line = p.line + 1;
+        p.col = 0;
+    } else if (b < 128 || b >= 192) {
+        p.col = p.col + if (b >= 240) { 2 } else { 1 };
+    }
+}
+
+fn skip_space(p: Parser) -> unit {
+    let n = p.src.len();
+    while (p.i < n) {
+        let b = p.src[p.i];
+        if (b == 32 || b == 9 || b == 10 || b == 13) {
+            step(p);
+        } else if (b == 47 && p.i + 1 < n && p.src[p.i + 1] == 47) {
+            while (p.i < n && p.src[p.i] != 10) {
+                step(p);
+            }
+        } else if (b == 47 && p.i + 1 < n && p.src[p.i + 1] == 42) {
+            step(p);
+            step(p);
+            while (p.i < n && !(p.src[p.i] == 42 && p.i + 1 < n && p.src[p.i + 1] == 47)) {
+                step(p);
+            }
+            if (p.i < n) {
+                step(p);
+                step(p);
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+fn add(nodes: [Node], parent: int, key: string, line: int, col: int) -> int {
+    let at = nodes.len();
+    nodes.push(
+        Node {
+            parent: parent,
+            key: key,
+            kind: "null",
+            text: "",
+            line: line,
+            col: col,
+            end_line: line,
+            end_col: col,
+            children: []
+        }
+    );
+    if (parent >= 0) {
+        nodes[parent].children.push(at);
+    }
+    at
+}
+
+fn json_value(p: Parser, parent: int, key: string, line: int, col: int, depth: int) -> int {
+    let at = add(p.nodes, parent, key, line, col);
+    let n = p.src.len();
+    if (depth > MAX_DEPTH) {
+        fail(p, "nested too deep");
+        return at;
+    }
+    let b = p.src[p.i];
+    if (b == 123) {
+        p.nodes[at].kind = "object";
+        step(p);
+        var going = true;
+        while (going && p.error == "") {
+            skip_space(p);
+            if (p.i >= n) {
+                fail(p, "a { is never closed");
+            } else if (p.src[p.i] == 125) {
+                step(p);
+                going = false;
+            } else if (p.src[p.i] != 34) {
+                fail(p, "a key in quotes was expected");
+            } else {
+                let key_line = p.line;
+                let key_col = p.col;
+                let raw = json_string(p);
+                skip_space(p);
+                if (p.error == "" && (p.i >= n || p.src[p.i] != 58)) {
+                    fail(p, "a : was expected after ${cut(raw)}");
+                }
+                if (p.error == "") {
+                    step(p);
+                    skip_space(p);
+                    if (p.i >= n) {
+                        fail(p, "a value was expected after ${cut(raw)}:");
+                    } else {
+                        let _c = json_value(p, at, unquoted(raw), key_line, key_col, depth + 1);
+                        after_item(p, 125);
+                    }
+                }
+            }
+        }
+        p.nodes[at].text = "{${p.nodes[at].children.len()}}";
+    } else if (b == 91) {
+        p.nodes[at].kind = "array";
+        step(p);
+        var going = true;
+        while (going && p.error == "") {
+            skip_space(p);
+            if (p.i >= n) {
+                fail(p, "a [ is never closed");
+            } else if (p.src[p.i] == 93) {
+                step(p);
+                going = false;
+            } else {
+                let _c = json_value(
+                    p,
+                    at,
+                    "${p.nodes[at].children.len()}",
+                    p.line,
+                    p.col,
+                    depth + 1
+                );
+                after_item(p, 93);
+            }
+        }
+        p.nodes[at].text = "[${p.nodes[at].children.len()}]";
+    } else if (b == 34) {
+        p.nodes[at].kind = "string";
+        p.nodes[at].text = cut(json_string(p));
+    } else {
+        let start = p.i;
+        while (p.i < n && !ends_word(p.src[p.i])) {
+            step(p);
+        }
+        let word = from_utf8(p.src.sub_bytes(start, p.i)).unwrap_or("");
+        p.nodes[at].text = word;
+        if (word == "true" || word == "false") {
+            p.nodes[at].kind = "boolean";
+        } else if (word == "null") {
+            p.nodes[at].kind = "null";
+        } else if (word != "" && parse_float(word).is_some()) {
+            p.nodes[at].kind = "number";
+        } else if (word == "") {
+            fail(p, "a value was expected");
+        } else {
+            fail(p, "${cut(word)} is not a value");
+        }
+    }
+    p.nodes[at].end_line = p.line;
+    p.nodes[at].end_col = p.col;
+    at
+}
+
+// After a member or an item: a comma, or the bracket that closes (left for
+// the loop to take).
+fn after_item(p: Parser, closing: int) -> unit {
+    if (p.error != "") {
+        return;
+    }
+    skip_space(p);
+    if (p.i < p.src.len() && p.src[p.i] == 44) {
+        step(p);
+    } else if (p.i < p.src.len() && p.src[p.i] != closing) {
+        fail(p, "a comma was expected");
+    }
+}
+
+fn ends_word(b: int) -> bool {
+    b == 44 || b == 93 || b == 125 || b == 32 || b == 9 || b == 10 || b == 13 || b == 58 || b == 47
+}
+
+// The string at p.i, quotes and all, as it is written.
+fn json_string(p: Parser) -> string {
+    let n = p.src.len();
+    let start = p.i;
+    step(p);
+    var closed = false;
+    while (p.i < n && !closed) {
+        let b = p.src[p.i];
+        if (b == 10) {
+            break;
+        }
+        step(p);
+        if (b == 92 && p.i < n) {
+            step(p);
+        } else if (b == 34) {
+            closed = true;
+        }
+    }
+    if (!closed) {
+        fail(p, "a string is never closed");
+    }
+    from_utf8(p.src.sub_bytes(start, p.i)).unwrap_or("")
+}
+
+// What a string in quotes says; as written when it does not read.
+fn unquoted(raw: string) -> string {
+    match (json.parse(raw).unwrap_or(json.Json.JNull)) {
+        json.Json.JStr(s) => s,
+        _ => if (raw.len() >= 2) { raw.substring(1, raw.len() - 1) } else { raw },
+    }
+}
+
+// --- YAML ---
+
+// A line that says something: its number, how far in it starts, and its
+// text without that, without a comment and without what trails.
+struct Line {
+    n: int,
+    indent: int,
+    text: string,
+}
+
+struct Yaml {
+    lines: [Line],
+    i: int,
+    nodes: [Node],
+    error: string,
+}
+
+// The YAML written by hand: block mappings and sequences, flow ones on a
+// line, block scalars, comments, several documents (then the top is the
+// list of them). Anchors and tags are left out of what is shown; an alias
+// is its name. Indentation is by spaces.
+pub fn parse_yaml(text: string) -> Doc {
+    let y = Yaml { lines: yaml_lines(text), i: 0, nodes: [], error: "" };
+    // The top, which holds the documents; with one, that one is the top.
+    let top = add(y.nodes, -1, "", 0, 0);
+    y.nodes[top].kind = "array";
+    while (y.i < y.lines.len()) {
+        let l = y.lines[y.i];
+        if (separator(l)) {
+            y.i = y.i + 1;
+            continue;
+        }
+        let at = add(y.nodes, top, "${y.nodes[top].children.len()}", l.n, l.indent);
+        yaml_block(y, at, l.indent, 0);
+        // What is left of the document was not where anything could be.
+        while (y.i < y.lines.len() && !separator(y.lines[y.i])) {
+            if (y.error == "") {
+                y.error = "line ${y.lines[y.i].n + 1}: the indentation does not fit";
+            }
+            y.i = y.i + 1;
+        }
+    }
+    let docs = y.nodes[top].children;
+    if (docs.len() == 0) {
+        return Doc { nodes: [], root: -1, error: y.error };
+    }
+    y.nodes[top].text = "[${docs.len()}]";
+    if (y.lines.len() > 0) {
+        let last = y.lines[y.lines.len() - 1];
+        y.nodes[top].end_line = last.n;
+        y.nodes[top].end_col = last.indent + last.text.len();
+    }
+    Doc { nodes: y.nodes, root: if (docs.len() == 1) { docs[0] } else { top }, error: y.error }
+}
+
+fn separator(l: Line) -> bool {
+    l.indent == 0 && (l.text == "---" || l.text.starts_with("--- ") || l.text == "...")
+}
+
+pub fn yaml_lines(text: string) -> [Line] {
+    var out: [Line] = [];
+    var n = 0;
+    for raw in text.split("\n") {
+        let b = raw.to_bytes();
+        var indent = 0;
+        while (indent < b.len() && b[indent] == 32) {
+            indent = indent + 1;
+        }
+        let said = without_comment(raw.substring(indent, raw.len())).trim();
+        if (said != "") {
+            out.push(Line { n: n, indent: indent, text: said });
+        }
+        n = n + 1;
+    }
+    out
+}
+
+// A line without its comment: a # at the start or after a space, outside
+// quotes.
+pub fn without_comment(text: string) -> string {
+    if (!text.contains("#")) {
+        return text;
+    }
+    let b = text.to_bytes();
+    var quote = 0;
+    var i = 0;
+    while (i < b.len()) {
+        let c = b[i];
+        if (quote != 0) {
+            if (c == 92 && quote == 34) {
+                i = i + 1;
+            } else if (c == quote) {
+                quote = 0;
+            }
+        } else if ((c == 34 || c == 39)
+            && (i == 0
+                || b[i - 1] == 32
+                || b[i - 1] == 58
+                || b[i - 1] == 91
+                || b[i - 1] == 123
+                || b[i - 1] == 44)) {
+            quote = c;
+        } else if (c == 35 && (i == 0 || b[i - 1] == 32 || b[i - 1] == 9)) {
+            return from_utf8(b.sub_bytes(0, i)).unwrap_or(text);
+        }
+        i = i + 1;
+    }
+    text
+}
+
+fn is_item(text: string) -> bool {
+    text == "-" || text.starts_with("- ")
+}
+
+// The lines at `indent` from y.i on, as the node `at`: a sequence, a
+// mapping, or one value on a line of its own.
+fn yaml_block(y: Yaml, at: int, indent: int, depth: int) -> unit {
+    if (depth > MAX_DEPTH) {
+        if (y.error == "") {
+            y.error = "line ${y.lines[y.i].n + 1}: nested too deep";
+        }
+        return;
+    }
+    let first = y.lines[y.i];
+    if (is_item(first.text)) {
+        y.nodes[at].kind = "array";
+        while (y.i < y.lines.len() && y.lines[y.i].indent == indent && is_item(y.lines[y.i].text)) {
+            let l = y.lines[y.i];
+            let after = l.text.substring(1, l.text.len());
+            let rest = after.trim();
+            let rest_col = indent + 1 + lead(after);
+            let key = "${y.nodes[at].children.len()}";
+            let item = add(y.nodes, at, key, l.n, indent);
+            if (rest != "" && !opens_flow(rest) && (is_item(rest) || entry_of(rest).found)) {
+                // A collection that starts on the dash's line: the rest of
+                // the line is its first line, as far in as it stands.
+                y.lines[y.i] = Line { n: l.n, indent: rest_col, text: rest };
+                yaml_block(y, item, rest_col, depth + 1);
+            } else {
+                y.i = y.i + 1;
+                yaml_value(y, item, indent, rest, l.n, rest_col, false, depth);
+            }
+            ends_here(y, item);
+            stray(y, indent);
+        }
+        y.nodes[at].text = "[${y.nodes[at].children.len()}]";
+    } else if (entry_of(first.text).found) {
+        y.nodes[at].kind = "object";
+        while (y.i < y.lines.len() && y.lines[y.i].indent == indent && !separator(y.lines[y.i])) {
+            let l = y.lines[y.i];
+            let e = entry_of(l.text);
+            y.i = y.i + 1;
+            if (!e.found) {
+                if (y.error == "") {
+                    y.error = "line ${l.n + 1}: a key and a : were expected";
+                }
+                continue;
+            }
+            let member = add(y.nodes, at, e.key, l.n, indent);
+            yaml_value(y, member, indent, e.rest, l.n, indent + e.rest_at, true, depth);
+            ends_here(y, member);
+            stray(y, indent);
+        }
+        y.nodes[at].text = "{${y.nodes[at].children.len()}}";
+    } else {
+        y.i = y.i + 1;
+        yaml_value(y, at, indent - 1, first.text, first.n, indent, false, depth);
+    }
+    ends_here(y, at);
+}
+
+// A node ends where the last line taken does.
+fn ends_here(y: Yaml, at: int) -> unit {
+    if (y.i == 0) {
+        return;
+    }
+    let last = y.lines[y.i - 1];
+    let end_col = last.indent + last.text.len();
+    if (last.n > y.nodes[at].end_line
+        || (last.n == y.nodes[at].end_line && end_col > y.nodes[at].end_col)) {
+        y.nodes[at].end_line = last.n;
+        y.nodes[at].end_col = end_col;
+    }
+}
+
+// The value of the node `at`, whose key (or dash) stands at `indent`: what
+// follows it on its line (`rest`, at `col`), or the lines further in.
+fn yaml_value(
+    y: Yaml,
+    at: int,
+    indent: int,
+    said: string,
+    line: int,
+    col: int,
+    in_map: bool,
+    depth: int
+) -> unit {
+    let rest = without_properties(said);
+    let more = y.i < y.lines.len() && !separator(y.lines[y.i]);
+    if (rest == "") {
+        if (more
+            && (y.lines[y.i].indent > indent
+                || (in_map && y.lines[y.i].indent == indent && is_item(y.lines[y.i].text)))) {
+            yaml_block(y, at, y.lines[y.i].indent, depth + 1);
+        } else {
+            y.nodes[at].kind = "null";
+            y.nodes[at].text = "null";
+        }
+        return;
+    }
+    if (rest.starts_with("|") || rest.starts_with(">")) {
+        // A block of text: its lines are the ones further in.
+        y.nodes[at].kind = "string";
+        y.nodes[at].text = if (more && y.lines[y.i].indent > indent) {
+            cut(y.lines[y.i].text)
+        } else {
+            ""
+        };
+        skip_deeper(y, indent);
+        return;
+    }
+    if (opens_flow(rest) && flow_closes(rest)) {
+        let f = Parser {
+            src: rest.to_bytes(),
+            i: 0,
+            line: line,
+            col: col,
+            nodes: y.nodes,
+            error: ""
+        };
+        flow_value(f, at, depth + 1);
+        if (f.error != "" && y.error == "") {
+            y.error = f.error;
+        }
+        skip_deeper(y, indent);
+        return;
+    }
+    scalar(y.nodes[at], rest);
+    // A plain value that goes on over the lines further in.
+    skip_deeper(y, indent);
+}
+
+// Lines further in that nothing took: said once, and passed over, so that
+// what follows them is still read.
+fn stray(y: Yaml, indent: int) -> unit {
+    while (y.i < y.lines.len() && y.lines[y.i].indent > indent && !separator(y.lines[y.i])) {
+        if (y.error == "") {
+            y.error = "line ${y.lines[y.i].n + 1}: the indentation does not fit";
+        }
+        y.i = y.i + 1;
+    }
+}
+
+fn skip_deeper(y: Yaml, indent: int) -> unit {
+    while (y.i < y.lines.len() && y.lines[y.i].indent > indent && !separator(y.lines[y.i])) {
+        y.i = y.i + 1;
+    }
+}
+
+// What a plain or quoted value is, and how it is shown.
+fn scalar(n: Node, said: string) -> unit {
+    n.text = cut(said);
+    let lower = said.to_lower();
+    if (said.starts_with("\"") || said.starts_with("'")) {
+        n.kind = "string";
+    } else if (said.starts_with("*")) {
+        n.kind = "alias";
+    } else if (lower == "true" || lower == "false") {
+        n.kind = "boolean";
+    } else if (lower == "null" || said == "~") {
+        n.kind = "null";
+    } else if (parse_float(said).is_some()) {
+        n.kind = "number";
+    } else {
+        n.kind = "string";
+    }
+}
+
+// A value without the anchor and the tag before it (&name, !tag).
+pub fn without_properties(said: string) -> string {
+    var rest = said;
+    var again = true;
+    while (again) {
+        again = false;
+        if (rest.starts_with("&") || rest.starts_with("!")) {
+            again = true;
+            rest = match (rest.index_of(" ")) {
+                Option.Some(space) => rest.substring(space + 1, rest.len()).trim(),
+                Option.None => "",
+            };
+        }
+    }
+    rest
+}
+
+struct Entry {
+    found: bool,
+    key: string,
+    rest: string,
+    // Where the rest starts, from the key's first character.
+    rest_at: int,
+}
+
+// A line as a mapping's entry: its key, and what follows the colon.
+pub fn entry_of(text: string) -> Entry {
+    let none = Entry { found: false, key: "", rest: "", rest_at: 0 };
+    if (text == ""
+        || opens_flow(text)
+        || text.starts_with("|")
+        || text.starts_with(">")
+        || text.starts_with("? ")) {
+        return none;
+    }
+    var colon = -1;
+    var key = "";
+    if (text.starts_with("\"") || text.starts_with("'")) {
+        let quote = text.substring(0, 1);
+        var i = 1;
+        var closing = -1;
+        while (i < text.len() && closing < 0) {
+            let c = text.substring(i, i + 1);
+            if (c == "\\" && quote == "\"") {
+                i = i + 1;
+            } else if (c == quote) {
+                closing = i;
+            }
+            i = i + 1;
+        }
+        if (closing < 0) {
+            return none;
+        }
+        let after = text.substring(closing + 1, text.len());
+        if (!after.trim().starts_with(":")) {
+            return none;
+        }
+        colon = closing + 1 + lead(after);
+        key = text.substring(1, closing);
+    } else {
+        colon = match (text.index_of(": ")) {
+            Option.Some(v) => v,
+            Option.None => if (text.ends_with(":")) { text.len() - 1 } else { -1 },
+        };
+        if (colon < 0) {
+            return none;
+        }
+        key = text.substring(0, colon).trim();
+    }
+    let after = text.substring(colon + 1, text.len());
+    if (after != "" && !after.starts_with(" ")) {
+        return none;
+    }
+    Entry { found: true, key: key, rest: after.trim(), rest_at: colon + 1 + lead(after) }
+}
+
+fn opens_flow(text: string) -> bool {
+    text.starts_with("{") || text.starts_with("[")
+}
+
+// Whether a flow collection that starts a line ends on it, with nothing
+// after.
+pub fn flow_closes(text: string) -> bool {
+    let b = text.to_bytes();
+    var open = 0;
+    var quote = 0;
+    var i = 0;
+    while (i < b.len()) {
+        let c = b[i];
+        if (quote != 0) {
+            if (c == 92 && quote == 34) {
+                i = i + 1;
+            } else if (c == quote) {
+                quote = 0;
+            }
+        } else if (c == 34 || c == 39) {
+            quote = c;
+        } else if (c == 123 || c == 91) {
+            open = open + 1;
+        } else if (c == 125 || c == 93) {
+            open = open - 1;
+            if (open == 0) {
+                return i == b.len() - 1;
+            }
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn skip_blanks(f: Parser) -> unit {
+    while (f.i < f.src.len() && (f.src[f.i] == 32 || f.src[f.i] == 9)) {
+        step(f);
+    }
+}
+
+// A flow value at f.i, as the node `at`: {a: 1, b: [2, 3]} on one line.
+fn flow_value(f: Parser, at: int, depth: int) -> unit {
+    let n = f.src.len();
+    skip_blanks(f);
+    if (f.i >= n || depth > MAX_DEPTH) {
+        f.nodes[at].text = "null";
+        return;
+    }
+    let b = f.src[f.i];
+    if (b == 123 || b == 91) {
+        let closing = if (b == 123) { 125 } else { 93 };
+        f.nodes[at].kind = if (b == 123) { "object" } else { "array" };
+        step(f);
+        var going = true;
+        while (going && f.error == "") {
+            skip_blanks(f);
+            if (f.i >= n) {
+                fail(f, "a flow collection is never closed");
+            } else if (f.src[f.i] == closing) {
+                step(f);
+                going = false;
+            } else if (f.src[f.i] == 44) {
+                step(f);
+            } else {
+                let line = f.line;
+                let col = f.col;
+                if (b == 123) {
+                    let key = flow_word(f, true);
+                    skip_blanks(f);
+                    let member = add(f.nodes, at, flow_plain(key), line, col);
+                    if (f.i < n && f.src[f.i] == 58) {
+                        step(f);
+                        flow_value(f, member, depth + 1);
+                    } else {
+                        f.nodes[member].text = "null";
+                    }
+                    f.nodes[member].end_line = f.line;
+                    f.nodes[member].end_col = f.col;
+                } else {
+                    let item = add(f.nodes, at, "${f.nodes[at].children.len()}", line, col);
+                    flow_value(f, item, depth + 1);
+                    f.nodes[item].end_line = f.line;
+                    f.nodes[item].end_col = f.col;
+                }
+            }
+        }
+        let many = f.nodes[at].children.len();
+        f.nodes[at].text = if (b == 123) { "{${many}}" } else { "[${many}]" };
+    } else {
+        let word = flow_word(f, false);
+        if (word == "") {
+            // Nothing a value could start with: one byte on, so that the
+            // loop above ends.
+            step(f);
+            fail(f, "a value was expected");
+        }
+        scalar(f.nodes[at], without_properties(word));
+    }
+    f.nodes[at].end_line = f.line;
+    f.nodes[at].end_col = f.col;
+}
+
+// A quoted or plain word of a flow collection, as written: up to a comma or
+// a closing bracket, and for a key up to its colon.
+fn flow_word(f: Parser, key: bool) -> string {
+    let n = f.src.len();
+    let start = f.i;
+    if (f.i < n && (f.src[f.i] == 34 || f.src[f.i] == 39)) {
+        let quote = f.src[f.i];
+        step(f);
+        var closed = false;
+        while (f.i < n && !closed) {
+            let b = f.src[f.i];
+            step(f);
+            if (b == 92 && quote == 34 && f.i < n) {
+                step(f);
+            } else if (b == quote) {
+                closed = true;
+            }
+        }
+        return from_utf8(f.src.sub_bytes(start, f.i)).unwrap_or("");
+    }
+    while (f.i < n) {
+        let b = f.src[f.i];
+        if (b == 44 || b == 93 || b == 125 || b == 123 || b == 91) {
+            break;
+        }
+        if (key && b == 58 && (f.i + 1 >= n || f.src[f.i + 1] == 32)) {
+            break;
+        }
+        step(f);
+    }
+    from_utf8(f.src.sub_bytes(start, f.i)).unwrap_or("").trim()
+}
+
+// A flow key without its quotes.
+fn flow_plain(word: string) -> string {
+    if (word.len() >= 2 && (word.starts_with("\"") || word.starts_with("'"))) {
+        return word.substring(1, word.len() - 1);
+    }
+    word
+}
+
+// --- the wire ---
+
+fn ask(st: State, method: string, params: string, w: Waiting) -> unit {
+    let id = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(id, w);
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": ${quoted(method)}, \"params\": ${params}}"
+    );
+}
+
+fn note(text: string) -> unit {
+    tell("ray/showMessage", json.obj().field("message", text).render());
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}
+
+// How many spaces a text starts with.
+fn lead(text: string) -> int {
+    let b = text.to_bytes();
+    var i = 0;
+    while (i < b.len() && b[i] == 32) {
+        i = i + 1;
+    }
+    i
+}

@@ -1,0 +1,827 @@
+// The HTTP client's service: an extension's own program, in raylang with the
+// net package, built with `ray build --native` (make example-extension).
+//
+// HTTP: Send Request at the Caret, in a .http or .rest file: the request the
+// caret is in is sent, and its response opens in a buffer (JSON laid out),
+// with its status, time, size and headers in the Output panel.
+//
+//     @host = https://api.example.com          a variable, for the whole file
+//
+//     ### list users                            ### starts a request
+//     GET {{host}}/users?page=2
+//     Authorization: Bearer {{$secret token}}   kept in the keychain: asked
+//     Accept: application/json                  for the first time it is used
+//
+//     ### add one
+//     POST {{host}}/users
+//     Content-Type: application/json
+//
+//     {"name": "Ada"}
+//
+// The text is the editor's, unsaved changes included (ray/readFile). One
+// request at a time; past a second it shows in the status bar, where it can
+// be given up on.
+//
+// Only the loop writes to stdout, and no fiber calls a closure made in the
+// function that spawned it (findings #584).
+
+import std/io;
+import std/json;
+import std/time;
+import net/http;
+
+struct State {
+    timeout_ms: int,
+    show_headers: bool,
+    next_id: int,
+    waiting: Map<int, Waiting>,
+    events: Channel<Event>,
+    // The request being put together: its text with the variables in, and
+    // the secrets it names, found so far.
+    draft: string,
+    secrets: Map<string, string>,
+    // The request under way.
+    sending: bool,
+    cancelled: bool,
+    started: int,
+    said: int,
+    title: string,
+}
+
+struct Event {
+    input: Option<bytes>,
+    done: Option<Done>,
+}
+
+// What came back, or why nothing did.
+struct Done {
+    request: Req,
+    status: int,
+    headers: [(string, string)],
+    body: bytes,
+    millis: int,
+    error: string,
+}
+
+struct Waiting {
+    purpose: string,
+    name: string,
+    line: int,
+}
+
+struct Req {
+    method: string,
+    url: string,
+    headers: [(string, string)],
+    body: string,
+}
+
+const METHODS: [string] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
+const SECRET_OPEN: string = "{{$secret ";
+
+const BODY_SHOWN: int = 20000000;
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        timeout_ms: 30000,
+        show_headers: true,
+        next_id: 1,
+        waiting: Map.new(),
+        events: Channel.new(),
+        draft: "",
+        secrets: Map.new(),
+        sending: false,
+        cancelled: false,
+        started: 0,
+        said: 0,
+        title: ""
+    };
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(events, Event { input: chunk, done: Option.None });
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 250);
+        var draining = true;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    match (ev.done) {
+                        Option.Some(done) => answered_request(st, done),
+                        Option.None => match (ev.input) {
+                            Option.Some(chunk) => {
+                                buf = buf + chunk;
+                            },
+                            Option.None => {
+                                running = false;
+                            },
+                        },
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        tell_progress(st);
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (st.waiting.get(asked)) {
+            Option.Some(w) => {
+                st.waiting.remove(asked);
+                let failed = json.member(msg, "error").is_some();
+                answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull), failed);
+            },
+            Option.None => { },
+        }
+        return;
+    }
+    if (method == "initialize") {
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        reply(id, "{\"capabilities\": {}}");
+    } else if (method == "ray/didChangeSettings") {
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+    } else if (method == "ray/runCommand") {
+        reply(id, "null");
+        let command = json.get_string(params, "command").unwrap_or("");
+        let context = json.member(params, "context").unwrap_or(json.Json.JNull);
+        if (command == "http.forget_secret") {
+            ask(
+                st,
+                "ray/input",
+                json.obj()
+                    .field("title", "Forget which secret")
+                    .field("prompt", "Its name, as in {{$secret name}}")
+                    .render(),
+                Waiting { purpose: "forget", name: "", line: 0 }
+            );
+            return;
+        }
+        let path = json.get_string(context, "path").unwrap_or("");
+        if (path == "") {
+            note("HTTP: run it in a .http or .rest file, with the caret in a request");
+            return;
+        }
+        if (st.sending) {
+            note("HTTP: ${st.title} is still on its way");
+            return;
+        }
+        let selection = json.member(context, "selection").unwrap_or(json.Json.JNull);
+        let start = json.member(selection, "start").unwrap_or(json.Json.JNull);
+        ask(
+            st,
+            "ray/readFile",
+            json.obj().field("path", path).render(),
+            Waiting { purpose: "file", name: "", line: json.get_int(start, "line").unwrap_or(0) }
+        );
+    } else if (method == "ray/cancelProgress") {
+        if (st.sending && json.get_string(params, "token").unwrap_or("") == "http") {
+            // net has no way to stop a request: its answer is given up on.
+            st.cancelled = true;
+            tell("ray/progress", "{\"token\": \"http\", \"done\": true}");
+            note("HTTP: ${st.title} given up on");
+        }
+    } else if (method == "ray/activate" || method == "initialized") {
+        // Nothing until something is asked.
+    } else if (method == "shutdown") {
+        reply(id, "null");
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+fn take_settings(st: State, settings: json.Json) -> unit {
+    let seconds = json.get_int(settings, "http.timeout_seconds").unwrap_or(30);
+    st.timeout_ms = if (seconds < 1) {
+        1000
+    } else if (seconds > 600) {
+        600000
+    } else {
+        seconds * 1000
+    };
+    st.show_headers = json.get_bool(settings, "http.show_headers").unwrap_or(true);
+}
+
+// An answer from the editor.
+fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
+    if (w.purpose == "file") {
+        if (failed) {
+            note("HTTP: the file could not be read");
+            return;
+        }
+        let text = json.get_string(result, "text").unwrap_or("");
+        match (block_at(text, w.line)) {
+            Result.Ok(block) => {
+                st.draft = substitute(block, variables_of(text));
+                st.secrets = Map.new();
+                next_secret(st);
+            },
+            Result.Err(e) => note("HTTP: ${e}"),
+        }
+    } else if (w.purpose == "secret") {
+        let kept = if (failed) { "" } else { json.as_string(result).unwrap_or("") };
+        if (kept != "") {
+            st.secrets.insert(w.name, kept);
+            next_secret(st);
+        } else {
+            ask(
+                st,
+                "ray/input",
+                json.obj()
+                    .field("title", "Secret ${w.name}")
+                    .field("prompt", "Kept in the system keychain, and used wherever a request says {{$secret ${w.name}}}")
+                    .field("password", true)
+                    .render(),
+                Waiting { purpose: "typed", name: w.name, line: 0 }
+            );
+        }
+    } else if (w.purpose == "typed") {
+        let value = json.as_string(result).unwrap_or("");
+        if (json.is_null(result) || value == "") {
+            note("HTTP: not sent: it needs the secret ${w.name}");
+            return;
+        }
+        st.secrets.insert(w.name, value);
+        ask(
+            st,
+            "ray/setSecret",
+            json.obj().field("name", w.name).field("value", value).render(),
+            Waiting { purpose: "kept", name: w.name, line: 0 }
+        );
+        next_secret(st);
+    } else if (w.purpose == "kept") {
+        if (failed) {
+            note("HTTP: the keychain would not keep ${w.name}; it will be asked for again");
+        }
+    } else if (w.purpose == "forget") {
+        let name = json.as_string(result).unwrap_or("").trim();
+        if (name != "") {
+            ask(
+                st,
+                "ray/setSecret",
+                json.obj().field("name", name).field("value", "").render(),
+                Waiting { purpose: "forgot", name: name, line: 0 }
+            );
+            note("HTTP: the secret ${name} was forgotten");
+        }
+    }
+}
+
+// The next secret the draft names and has not got: asked of the keychain.
+// With all of them in, the request is sent.
+fn next_secret(st: State) -> unit {
+    for name in secret_names(st.draft) {
+        if (st.secrets.get(name).is_none()) {
+            if (!valid_secret(name)) {
+                note("HTTP: ${name} is not a name a secret can have (letters, digits, . _ -)");
+                return;
+            }
+            ask(
+                st,
+                "ray/getSecret",
+                json.obj().field("name", name).render(),
+                Waiting { purpose: "secret", name: name, line: 0 }
+            );
+            return;
+        }
+    }
+    var text = st.draft;
+    for name in st.secrets.keys() {
+        text = text.replace("${SECRET_OPEN}${name}}}", st.secrets.get(name).unwrap_or(""));
+    }
+    st.draft = "";
+    st.secrets = Map.new();
+    match (parse_request(text)) {
+        Result.Ok(req) => send_request(st, req),
+        Result.Err(e) => note("HTTP: ${e}"),
+    }
+}
+
+fn valid_secret(name: string) -> bool {
+    if (name == "" || name.len() > 64) {
+        return false;
+    }
+    for ch in name.chars() {
+        let c = to_string(ch);
+        let ok = (c >= "a" && c <= "z")
+            || (c >= "A" && c <= "Z")
+            || (c >= "0" && c <= "9")
+            || c == "."
+            || c == "_"
+            || c == "-";
+        if (!ok) {
+            return false;
+        }
+    }
+    true
+}
+
+// --- reading the file ---
+
+// The request the line is in: the lines between the `###` before it and the
+// one after.
+pub fn block_at(text: string, line: int) -> Result<string, string> {
+    let lines = text.replace("\r\n", "\n").split("\n");
+    var from = 0;
+    var to = lines.len();
+    var i = 0;
+    while (i < lines.len()) {
+        if (lines[i].starts_with("###")) {
+            if (i <= line) {
+                from = i + 1;
+            } else if (to == lines.len()) {
+                to = i;
+            }
+        }
+        i = i + 1;
+    }
+    let block = lines.slice(from, to).join("\n");
+    if (request_line(block) == "") {
+        return Result.Err("the caret is not in a request (a line like GET https://…)");
+    }
+    Result.Ok(block)
+}
+
+// The file's variables: every `@name = value` line, a value naming others
+// resolved.
+pub fn variables_of(text: string) -> Map<string, string> {
+    var out: Map<string, string> = Map.new();
+    for raw in text.replace("\r\n", "\n").split("\n") {
+        let line = raw.trim();
+        if (!line.starts_with("@")) {
+            continue;
+        }
+        let eq = line.index_of("=").unwrap_or(-1);
+        if (eq > 1) {
+            out.insert(line.substring(1, eq).trim(), line.substring(eq + 1, line.len()).trim());
+        }
+    }
+    var pass = 0;
+    while (pass < 5) {
+        for name in out.keys() {
+            let value = out.get(name).unwrap_or("");
+            if (value.contains("{{")) {
+                out.insert(name, substitute(value, out));
+            }
+        }
+        pass = pass + 1;
+    }
+    out
+}
+
+// `{{name}}` replaced by the variable's value; one that is not a variable
+// (a secret, a typo) is left as it is.
+pub fn substitute(text: string, vars: Map<string, string>) -> string {
+    var out = text;
+    for name in vars.keys() {
+        out = out.replace("{{${name}}}", vars.get(name).unwrap_or(""));
+    }
+    out
+}
+
+// The secrets a text names: each `{{$secret name}}`, once.
+pub fn secret_names(text: string) -> [string] {
+    var out: [string] = [];
+    var rest = text;
+    var looking = true;
+    while (looking) {
+        let at = rest.index_of(SECRET_OPEN).unwrap_or(-1);
+        if (at < 0) {
+            looking = false;
+        } else {
+            rest = rest.substring(at + SECRET_OPEN.len(), rest.len());
+            let end = rest.index_of("}}").unwrap_or(-1);
+            if (end < 0) {
+                looking = false;
+            } else {
+                let name = rest.substring(0, end).trim();
+                if (!out.contains(name)) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn skipped(line: string) -> bool {
+    let l = line.trim();
+    l == "" || l.starts_with("#") || l.starts_with("//") || l.starts_with("@")
+}
+
+// A block's request line: its first line that is not blank, a comment or a
+// variable; "" when it has none.
+fn request_line(block: string) -> string {
+    for line in block.split("\n") {
+        if (!skipped(line)) {
+            return line.trim();
+        }
+    }
+    ""
+}
+
+// A block as a request: `[METHOD] URL [HTTP/1.1]`, then headers until a
+// blank line, then the body.
+pub fn parse_request(block: string) -> Result<Req, string> {
+    let lines = block.split("\n");
+    var i = 0;
+    while (i < lines.len() && skipped(lines[i])) {
+        i = i + 1;
+    }
+    if (i >= lines.len()) {
+        return Result.Err("there is no request here");
+    }
+    var words: [string] = [];
+    for w in lines[i].trim().split(" ") {
+        if (w != "") {
+            words.push(w);
+        }
+    }
+    var method = "GET";
+    var url = words[0];
+    if (METHODS.contains(words[0].to_upper())) {
+        method = words[0].to_upper();
+        if (words.len() < 2) {
+            return Result.Err("${method} what? The request line has no URL");
+        }
+        url = words[1];
+    }
+    if (!url.starts_with("http://") && !url.starts_with("https://")) {
+        if (url.contains("{{")) {
+            return Result.Err("${url} names a variable the file does not define (@name = value)");
+        }
+        return Result.Err("${url} is not a URL: it must start with http:// or https://");
+    }
+    i = i + 1;
+    var headers: [(string, string)] = [];
+    while (i < lines.len() && lines[i].trim() != "") {
+        let line = lines[i].trim();
+        if (!line.starts_with("#") && !line.starts_with("//")) {
+            let colon = line.index_of(":").unwrap_or(-1);
+            if (colon <= 0) {
+                return Result.Err(
+                    "\"${line}\" is not a header (Name: value); a blank line goes before the body"
+                );
+            }
+            headers.push(
+                (line.substring(0, colon).trim(), line.substring(colon + 1, line.len()).trim())
+            );
+        }
+        i = i + 1;
+    }
+    var body: [string] = [];
+    i = i + 1;
+    while (i < lines.len()) {
+        body.push(lines[i]);
+        i = i + 1;
+    }
+    Result.Ok(Req { method: method, url: url, headers: headers, body: body.join("\n").trim() })
+}
+
+// --- sending ---
+
+fn has_header(req: Req, name: string) -> bool {
+    for h in req.headers {
+        if (h.0.to_lower() == name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn send_request(st: State, req: Req) -> unit {
+    st.sending = true;
+    st.cancelled = false;
+    st.started = time.now();
+    st.said = 0;
+    st.title = "${req.method} ${short_url(req.url)}";
+    note("→ ${req.method} ${req.url}");
+    var headers: Map<string, string> = Map.new();
+    for h in req.headers {
+        headers.insert(h.0, h.1);
+    }
+    if (!has_header(req, "user-agent")) {
+        headers.insert("User-Agent", "ray-sublime-http");
+    }
+    if (req.body != ""
+        && !has_header(req, "content-type")
+        && (req.body.starts_with("{") || req.body.starts_with("["))) {
+        headers.insert("Content-Type", "application/json");
+    }
+    let timeout = st.timeout_ms;
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        let t0 = time.now();
+        let nothing: [int] = [];
+        let done = match (http.request_bytes(req.method, req.url, req.body.to_bytes(), headers, timeout)) {
+            Result.Ok(r) => Done {
+                request: req,
+                status: r.status,
+                headers: r.raw_headers,
+                body: r.body,
+                millis: time.now() - t0,
+                error: ""
+            },
+            Result.Err(e) => Done {
+                request: req,
+                status: 0,
+                headers: [],
+                body: bytes_of(nothing),
+                millis: time.now() - t0,
+                error: e
+            },
+        };
+        send(events, Event { input: Option.None, done: Option.Some(done) });
+    });
+}
+
+fn tell_progress(st: State) -> unit {
+    if (!st.sending || st.cancelled) {
+        return;
+    }
+    let seconds = (time.now() - st.started) / 1000;
+    if (seconds > st.said) {
+        st.said = seconds;
+        tell(
+            "ray/progress",
+            json.obj()
+                .field("token", "http")
+                .field("title", st.title)
+                .field("message", "${seconds} s")
+                .field("cancellable", true)
+                .render()
+        );
+    }
+}
+
+// The response: said in the Output panel, its body in a buffer.
+fn answered_request(st: State, done: Done) -> unit {
+    st.sending = false;
+    if (st.cancelled) {
+        st.cancelled = false;
+        return;
+    }
+    if (st.said > 0) {
+        tell("ray/progress", "{\"token\": \"http\", \"done\": true}");
+    }
+    if (done.error != "") {
+        note("✗ ${st.title}: ${done.error}");
+        tell(
+            "ray/setStatus",
+            json.obj().field("text", "✗ ${st.title}").field("tooltip", done.error).render()
+        );
+        return;
+    }
+    let kind = content_type(done.headers);
+    let summary = "${done.status} ${reason(done.status)} · ${done.millis} ms · ${size_text(done.body.len())}";
+    note("← ${summary}${if (kind == "") { "" } else { " · ${kind}" }}");
+    if (st.show_headers) {
+        for h in done.headers {
+            note("   ${h.0}: ${h.1}");
+        }
+    }
+    tell(
+        "ray/setStatus",
+        json.obj()
+            .field("text", "${done.status} · ${done.millis} ms")
+            .field("tooltip", "${st.title}: ${summary}")
+            .render()
+    );
+    if (done.body.len() == 0) {
+        note("   (no body)");
+        return;
+    }
+    if (done.body.len() > BODY_SHOWN) {
+        note("   the body is too big to open (${size_text(done.body.len())})");
+        return;
+    }
+    let text = match (from_utf8(done.body)) {
+        Result.Ok(t) => t,
+        Result.Err(_e) => {
+            note(
+                "   the body is not text (${size_text(done.body.len())} of ${if (kind == "") { "binary" } else { kind }})"
+            );
+            return;
+        },
+    };
+    let language = language_of(kind, text);
+    let shown = if (language == "json") { laid_out(text) } else { text };
+    let request = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(request, Waiting { purpose: "opened", name: "", line: 0 });
+    var params = json.obj()
+        .field("title", "${st.title} · ${done.status}${if (language == "") { "" } else { ".${language}" }}")
+        .field("text", shown);
+    if (language != "") {
+        params = params.field("language", language);
+    }
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${request}, \"method\": \"ray/openDocument\", \"params\": ${params.render()}}"
+    );
+}
+
+fn content_type(headers: [(string, string)]) -> string {
+    for h in headers {
+        if (h.0.to_lower() == "content-type") {
+            let semi = h.1.index_of(";").unwrap_or(h.1.len());
+            return h.1.substring(0, semi).trim().to_lower();
+        }
+    }
+    ""
+}
+
+// The syntax a body is shown in: by its content type, or by its looks.
+pub fn language_of(kind: string, text: string) -> string {
+    let start = text.trim();
+    if (kind.contains("json")
+        || ((start.starts_with("{") || start.starts_with("[")) && json.parse(start).is_ok())) {
+        "json"
+    } else if (kind.contains("html")) {
+        "html"
+    } else if (kind.contains("xml")) {
+        "xml"
+    } else if (kind.contains("javascript")) {
+        "js"
+    } else if (kind.contains("css")) {
+        "css"
+    } else if (kind.contains("yaml")) {
+        "yaml"
+    } else if (kind.contains("markdown")) {
+        "md"
+    } else {
+        ""
+    }
+}
+
+// JSON on lines of its own; what is not JSON after all, as it came.
+fn laid_out(text: string) -> string {
+    if (json.parse(text).is_ok()) {
+        json.reindent(text, 2)
+    } else {
+        text
+    }
+}
+
+pub fn size_text(n: int) -> string {
+    if (n < 1024) {
+        "${n} B"
+    } else if (n < 1048576) {
+        "${n / 1024}.${(n % 1024) * 10 / 1024} kB"
+    } else {
+        "${n / 1048576}.${(n % 1048576) * 10 / 1048576} MB"
+    }
+}
+
+// The URL without its scheme and its query, for a title.
+pub fn short_url(url: string) -> string {
+    var rest = url;
+    let scheme = rest.index_of("://").unwrap_or(-1);
+    if (scheme >= 0) {
+        rest = rest.substring(scheme + 3, rest.len());
+    }
+    let q = rest.index_of("?").unwrap_or(rest.len());
+    rest = rest.substring(0, q);
+    if (rest.len() > 60) {
+        rest = "${rest.substring(0, 59)}…";
+    }
+    rest
+}
+
+fn reason(status: int) -> string {
+    if (status == 200) {
+        "OK"
+    } else if (status == 201) {
+        "Created"
+    } else if (status == 202) {
+        "Accepted"
+    } else if (status == 204) {
+        "No Content"
+    } else if (status == 301) {
+        "Moved Permanently"
+    } else if (status == 302) {
+        "Found"
+    } else if (status == 304) {
+        "Not Modified"
+    } else if (status == 400) {
+        "Bad Request"
+    } else if (status == 401) {
+        "Unauthorized"
+    } else if (status == 403) {
+        "Forbidden"
+    } else if (status == 404) {
+        "Not Found"
+    } else if (status == 405) {
+        "Method Not Allowed"
+    } else if (status == 409) {
+        "Conflict"
+    } else if (status == 422) {
+        "Unprocessable Content"
+    } else if (status == 429) {
+        "Too Many Requests"
+    } else if (status == 500) {
+        "Internal Server Error"
+    } else if (status == 502) {
+        "Bad Gateway"
+    } else if (status == 503) {
+        "Service Unavailable"
+    } else if (status == 504) {
+        "Gateway Timeout"
+    } else {
+        ""
+    }
+}
+
+// --- the wire ---
+
+fn ask(st: State, method: string, params: string, w: Waiting) -> unit {
+    let id = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(id, w);
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": ${quoted(method)}, \"params\": ${params}}"
+    );
+}
+
+fn note(text: string) -> unit {
+    tell("ray/showMessage", json.obj().field("message", text).render());
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}

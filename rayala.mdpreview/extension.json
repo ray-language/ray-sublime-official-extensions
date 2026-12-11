@@ -1,0 +1,43 @@
+{
+    "id": "rayala.mdpreview",
+    "name": "Markdown Preview+",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "A Markdown file drawn beside its text as you type, with Mermaid diagrams and KaTeX formulas. The engines are not in the editor: each is downloaded once, when a document first needs it, and checked.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": ["onCommand:mdpreview.open", "onSheet:mdpreview.view"],
+    "events": ["change", "save", "settings"],
+    "permissions": ["process", "network:cdn.jsdelivr.net"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/mdpreview"],
+            "macos-x86_64": ["bin/macos-x86_64/mdpreview"],
+            "linux-x86_64": ["bin/linux-x86_64/mdpreview"],
+            "linux-aarch64": ["bin/linux-aarch64/mdpreview"],
+            "windows-x86_64": ["bin/windows-x86_64/mdpreview.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/mdpreview.exe"]
+        },
+        "dev": ["ray", "run", "server/mdpreview.ray"]
+    },
+    "contributes": {
+        "sheets": [{ "id": "mdpreview.view", "title": "Markdown Preview+", "kind": "web", "html": "ui/preview.html" }],
+        "commands": [{ "id": "mdpreview.open", "title": "Markdown Preview+: Open the Preview", "run": "service" }],
+        "menus": {
+            "tab_context": [{ "command": "mdpreview.open", "files": ["*.md", "*.markdown", "*.mdx"] }],
+            "file_context": [{ "command": "mdpreview.open", "files": ["*.md", "*.markdown", "*.mdx"] }],
+            "editor_context": [{ "command": "mdpreview.open", "files": ["*.md", "*.markdown", "*.mdx"] }]
+        },
+        "settings": {
+            "mdpreview.cdn": {
+                "type": "string",
+                "default": "https://cdn.jsdelivr.net/npm",
+                "description": "Where the engines are downloaded from: an npm mirror that serves <package>@<version>/<file>. What comes is checked against the published file's SHA-256 wherever it comes from."
+            },
+            "mdpreview.cache_dir": {
+                "type": "string",
+                "default": "",
+                "description": "The folder the downloaded engines are kept in. Empty: the system's cache folder."
+            }
+        }
+    }
+}

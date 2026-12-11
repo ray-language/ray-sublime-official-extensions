@@ -1,0 +1,68 @@
+{
+    "id": "rayala.github",
+    "name": "GitHub",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "The open folder's GitHub repository: its pull requests and issues in a panel, each one in a sheet with its comments and checks, the current branch's checks in the status bar, and the same for the agent.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": [
+        "onFolder:.git",
+        "onCommand:github.sign_in",
+        "onCommand:github.open_number",
+        "onPanel:github.items",
+        "onSheet:github.item",
+        "onTool:github_list",
+        "onTool:github_item"
+    ],
+    "permissions": ["process", "network", "files"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/github"],
+            "macos-x86_64": ["bin/macos-x86_64/github"],
+            "linux-x86_64": ["bin/linux-x86_64/github"],
+            "linux-aarch64": ["bin/linux-aarch64/github"],
+            "windows-x86_64": ["bin/windows-x86_64/github.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/github.exe"]
+        },
+        "dev": ["ray", "run", "server/github.ray"]
+    },
+    "contributes": {
+        "sheets": [
+            { "id": "github.item", "title": "GitHub", "kind": "web", "html": "ui/item.html" }
+        ],
+        "panels": [{ "id": "github.items", "title": "GitHub", "kind": "tree" }],
+        "commands": [
+            { "id": "github.sign_in", "title": "GitHub: Sign In with a Token…", "run": "service" },
+            { "id": "github.sign_out", "title": "GitHub: Sign Out", "run": "service" },
+            { "id": "github.refresh", "title": "GitHub: Refresh", "run": "service" },
+            { "id": "github.open_number", "title": "GitHub: Open Issue or Pull Request…", "run": "service" },
+            { "id": "github.open_item", "title": "GitHub: Open Item", "run": "service" },
+            { "id": "github.checks", "title": "GitHub: Checks of This Branch", "run": "service" }
+        ],
+        "tools": [
+            {
+                "name": "github_list",
+                "description": "The open pull requests or issues of the project's GitHub repository: number, title, author, labels.",
+                "read_only": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["pulls", "issues"], "description": "Pull requests or issues" },
+                        "state": { "type": "string", "enum": ["open", "closed", "all"], "description": "Default open" }
+                    },
+                    "required": ["kind"]
+                }
+            },
+            {
+                "name": "github_item",
+                "description": "One issue or pull request of the project's GitHub repository: its description and comments, and for a pull request its branches, size and checks.",
+                "read_only": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "number": { "type": "integer", "description": "The issue's or pull request's number" } },
+                    "required": ["number"]
+                }
+            }
+        ]
+    }
+}

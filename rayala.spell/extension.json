@@ -1,0 +1,33 @@
+{
+    "id": "rayala.spell",
+    "name": "Spell Check: Words",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "Beside the editor's own spelling checker, in prose files: the words of a word list offered as you type, and for a word that is not in it, the ones close to it on hover.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": ["onCompletion", "onHover"],
+    "events": ["settings"],
+    "permissions": ["process"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/spell"],
+            "macos-x86_64": ["bin/macos-x86_64/spell"],
+            "linux-x86_64": ["bin/linux-x86_64/spell"],
+            "linux-aarch64": ["bin/linux-aarch64/spell"],
+            "windows-x86_64": ["bin/windows-x86_64/spell.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/spell.exe"]
+        },
+        "dev": ["ray", "run", "server/spell.ray"]
+    },
+    "contributes": {
+        "completions": [{ "files": ["*.md", "*.markdown", "*.mdx", "*.txt", "*.rst", "*.adoc", "*.tex"] }],
+        "hovers": [{ "files": ["*.md", "*.markdown", "*.mdx", "*.txt", "*.rst", "*.adoc", "*.tex"] }],
+        "settings": {
+            "spell.word_list": {
+                "type": "string",
+                "default": "",
+                "description": "A file with a word a line, or a Hunspell .dic (its stems are taken). Empty: the system's /usr/share/dict/words."
+            }
+        }
+    }
+}

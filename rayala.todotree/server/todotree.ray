@@ -1,0 +1,622 @@
+// The TODO tree's service: an extension's own program, in raylang, built
+// with `ray build --native` (make example-extension).
+//
+//   the panel todotree.notes   the files with notes, and each file's notes
+//                              (ray/treeChildren); a note opens it at its line
+//   the tool todo_list         the same, as text, for the agent
+//
+// The files are the ones git knows and does not ignore (`git ls-files -co
+// --exclude-standard`); in a folder that is not a repository, every file a
+// few levels deep, leaving out hidden and the usual build folders. The scan
+// runs in a fiber when the service starts; a file saved is read again.
+//
+// Only the loop writes to stdout, and no fiber calls a closure made in the
+// function that spawned it (findings #584).
+
+import std/fs;
+import std/io;
+import std/json;
+import std/process;
+
+struct State {
+    folder: string,
+    tags: [string],
+    next_id: int,
+    events: Channel<Event>,
+    // The files with notes, and each one's notes, side by side.
+    files: [string],
+    notes: [[Note]],
+    scanned: bool,
+    scanning: bool,
+    // A scan was asked for while one ran: another follows.
+    again: bool,
+    parked: [Parked],
+}
+
+struct Event {
+    input: Option<bytes>,
+    scan: Option<Scan>,
+}
+
+struct Scan {
+    files: [string],
+    notes: [[Note]],
+}
+
+struct Parked {
+    id: json.Json,
+    method: string,
+    params: json.Json,
+}
+
+// A note: the word that marks it, the line's text from it on, and the line,
+// zero-based.
+struct Note {
+    tag: string,
+    text: string,
+    line: int,
+}
+
+const SEP: string = "\u{1}";
+
+const DEFAULT_TAGS: [string] = ["TODO", "FIXME", "HACK", "XXX"];
+
+const SKIP_DIRS: [string] = [
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "bundle",
+    "vendor",
+    "__pycache__"
+];
+
+const SKIP_ENDINGS: [string] = [".lock", ".min.js", ".min.css", ".map", ".svg", ".snap"];
+
+const MAX_FILES: int = 20000;
+
+const MAX_FILE_BYTES: int = 1048576;
+
+const MAX_LINE: int = 2000;
+
+const MAX_NOTES: int = 5000;
+
+const TEXT_SHOWN: int = 160;
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        folder: "",
+        tags: DEFAULT_TAGS,
+        next_id: 1,
+        events: Channel.new(),
+        files: [],
+        notes: [],
+        scanned: false,
+        scanning: false,
+        again: false,
+        parked: []
+    };
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(events, Event { input: chunk, scan: Option.None });
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 1000);
+        var draining = true;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    match (ev.scan) {
+                        Option.Some(scan) => scan_done(st, scan),
+                        Option.None => match (ev.input) {
+                            Option.Some(chunk) => {
+                                buf = buf + chunk;
+                            },
+                            Option.None => {
+                                running = false;
+                            },
+                        },
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "initialize") {
+        st.folder = json.get_string(params, "folder").unwrap_or("");
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        reply(id, "{\"capabilities\": {}}");
+        start_scan(st);
+    } else if (method == "ray/didChangeSettings") {
+        let before = st.tags.join(",");
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        if (st.tags.join(",") != before) {
+            start_scan(st);
+        }
+    } else if (method == "ray/didSave") {
+        saved(st, json.get_string(params, "path").unwrap_or(""));
+    } else if (method == "shutdown") {
+        reply(id, "null");
+    } else if (method == "ray/runCommand" || method == "ray/treeChildren" || method == "ray/callTool") {
+        if (st.scanned) {
+            serve(st, id, method, params);
+        } else {
+            st.parked.push(Parked { id: id, method: method, params: params });
+        }
+    } else if (method == "") {
+        // The editor's answer to a ray/showDocument: nothing to do with it.
+    } else if (method == "ray/activate" || method == "initialized") {
+        // Nothing until something is asked.
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
+    if (method == "ray/runCommand") {
+        reply(id, "null");
+        let command = json.get_string(params, "command").unwrap_or("");
+        let context = json.member(params, "context").unwrap_or(json.Json.JNull);
+        let node = json.get_string(context, "node").unwrap_or("");
+        if (command == "todotree.refresh") {
+            start_scan(st);
+        } else if (command == "todotree.open" && node.starts_with("note${SEP}")) {
+            // "note" SEP file SEP line
+            let parts = node.split(SEP);
+            if (parts.len() >= 3) {
+                let request = st.next_id;
+                st.next_id = st.next_id + 1;
+                say(
+                    "{\"jsonrpc\": \"2.0\", \"id\": ${request}, \"method\": \"ray/showDocument\", \"params\": ${json.obj().field("path", parts[1]).field("range", json.obj().field("start", json.obj().field("line", parse_int(parts[2]).unwrap_or(0)).field("character", 0))).render()}}"
+                );
+            }
+        }
+    } else if (method == "ray/treeChildren") {
+        reply(
+            id,
+            json.obj()
+                .field("nodes", tree_children(st, json.get_string(params, "node").unwrap_or("")))
+                .render()
+        );
+    } else if (method == "ray/callTool") {
+        let arguments = json.member(params, "arguments").unwrap_or(json.Json.JNull);
+        let under = json.get_string(arguments, "path").unwrap_or("");
+        reply(
+            id,
+            json.obj()
+                .field("content", json.arr().item(json.obj().field("type", "text").field("text", list_text(st, under))))
+                .render()
+        );
+    }
+}
+
+fn take_settings(st: State, settings: json.Json) -> unit {
+    let tags = tags_of(json.get_string(settings, "todotree.tags").unwrap_or(""));
+    st.tags = if (tags.len() == 0) { DEFAULT_TAGS } else { tags };
+}
+
+// The setting's words: split at commas, trimmed, the empty ones left out.
+pub fn tags_of(setting: string) -> [string] {
+    var out: [string] = [];
+    for part in setting.split(",") {
+        let tag = part.trim();
+        if (tag != "" && !out.contains(tag)) {
+            out.push(tag);
+        }
+    }
+    out
+}
+
+// --- the scan ---
+
+fn start_scan(st: State) -> unit {
+    if (st.scanning) {
+        st.again = true;
+        return;
+    }
+    st.scanning = true;
+    let folder = st.folder;
+    let tags = st.tags;
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        send(events, Event { input: Option.None, scan: Option.Some(scan(folder, tags)) });
+    });
+}
+
+fn scan_done(st: State, found: Scan) -> unit {
+    st.files = found.files;
+    st.notes = found.notes;
+    st.scanning = false;
+    let first = !st.scanned;
+    st.scanned = true;
+    if (st.again) {
+        st.again = false;
+        start_scan(st);
+    }
+    let parked = st.parked;
+    st.parked = [];
+    for p in parked {
+        serve(st, p.id, p.method, p.params);
+    }
+    if (!first) {
+        tell("ray/refreshPanel", json.obj().field("panel", "todotree.notes").render());
+    }
+}
+
+fn scan(folder: string, tags: [string]) -> Scan {
+    var files: [string] = [];
+    var notes: [[Note]] = [];
+    if (folder == "") {
+        return Scan { files: files, notes: notes };
+    }
+    var total = 0;
+    for rel in project_files(folder) {
+        if (total >= MAX_NOTES) {
+            break;
+        }
+        let found = notes_in_file("${folder}/${rel}", tags);
+        if (found.len() > 0) {
+            total = total + found.len();
+            files.push(rel);
+            notes.push(found);
+        }
+    }
+    Scan { files: files, notes: notes }
+}
+
+// The project's files, relative to the folder: git's when it is a
+// repository, else a walk.
+fn project_files(folder: string) -> [string] {
+    var out: [string] = [];
+    let listed = process.cmd("git", ["ls-files", "-co", "--exclude-standard"])
+        .dir(folder)
+        .timeout_ms(15000)
+        .max_output(16777216)
+        .run();
+    match (listed) {
+        Result.Ok(got) => {
+            match (got.exit) {
+                process.Exit.Code(0) => {
+                    for line in from_utf8(got.stdout).unwrap_or("").split("\n") {
+                        // A name with odd characters comes quoted: left out.
+                        if (line != ""
+                            && !line.starts_with("\"")
+                            && wanted(line)
+                            && out.len() < MAX_FILES) {
+                            out.push(line);
+                        }
+                    }
+                    return out.sort();
+                },
+                _ => { },
+            }
+        },
+        Result.Err(_e) => { },
+    }
+    walk(folder, "", 0, out);
+    out.sort()
+}
+
+fn walk(root: string, rel: string, depth: int, out: [string]) -> unit {
+    if (depth > 8 || out.len() >= MAX_FILES) {
+        return;
+    }
+    let dir = if (rel == "") { root } else { "${root}/${rel}" };
+    let names = match (fs.list_dir(dir)) {
+        Result.Ok(v) => v,
+        Result.Err(_e) => {
+            return;
+        },
+    };
+    for name in names {
+        if (name.starts_with(".") || SKIP_DIRS.contains(name)) {
+            continue;
+        }
+        let child = if (rel == "") { name } else { "${rel}/${name}" };
+        if (fs.is_dir("${root}/${child}")) {
+            walk(root, child, depth + 1, out);
+        } else if (wanted(child)) {
+            out.push(child);
+        }
+    }
+}
+
+// Not a lock file, a minified one or a picture.
+pub fn wanted(rel: string) -> bool {
+    let lower = rel.to_lower();
+    for ending in SKIP_ENDINGS {
+        if (lower.ends_with(ending)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn notes_in_file(path: string, tags: [string]) -> [Note] {
+    let size = match (fs.stat(path)) {
+        Result.Ok(s) => s.size,
+        Result.Err(_e) => -1,
+    };
+    if (size < 0 || size > MAX_FILE_BYTES) {
+        return [];
+    }
+    // A file that is not text is not read.
+    match (fs.read_file(path)) {
+        Result.Ok(text) => notes_in(text, tags),
+        Result.Err(_e) => [],
+    }
+}
+
+// The notes of a text: a line's first tag that stands as a whole word.
+pub fn notes_in(text: string, tags: [string]) -> [Note] {
+    var out: [Note] = [];
+    var any = false;
+    for tag in tags {
+        if (text.contains(tag)) {
+            any = true;
+        }
+    }
+    if (!any) {
+        return out;
+    }
+    var n = 0;
+    for line in text.split("\n") {
+        if (line.len() <= MAX_LINE) {
+            var best = -1;
+            var best_tag = "";
+            for tag in tags {
+                let at = word_at(line, tag);
+                if (at >= 0 && (best < 0 || at < best)) {
+                    best = at;
+                    best_tag = tag;
+                }
+            }
+            if (best >= 0) {
+                var shown = line.substring(best, line.len()).trim();
+                if (shown.len() > TEXT_SHOWN) {
+                    shown = "${shown.substring(0, TEXT_SHOWN)}…";
+                }
+                out.push(Note { tag: best_tag, text: shown, line: n });
+            }
+        }
+        n = n + 1;
+    }
+    out
+}
+
+// Where `word` first stands in `line` with no letter, digit or _ on either
+// side; -1 when it does not.
+pub fn word_at(line: string, word: string) -> int {
+    var from = 0;
+    while (from <= line.len() - word.len()) {
+        let rest = line.substring(from, line.len());
+        let found = rest.index_of(word).unwrap_or(-1);
+        if (found < 0) {
+            return -1;
+        }
+        let at = from + found;
+        let end = at + word.len();
+        let before = at == 0 || !in_word(line.substring(at - 1, at));
+        let after = end >= line.len() || !in_word(line.substring(end, end + 1));
+        if (before && after) {
+            return at;
+        }
+        from = at + 1;
+    }
+    -1
+}
+
+fn in_word(c: string) -> bool {
+    (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "_"
+}
+
+// A file was saved: its notes read again, and the panel told when they
+// are not what they were.
+fn saved(st: State, path: string) -> unit {
+    if (!st.scanned || st.folder == "" || !path.starts_with("${st.folder}/")) {
+        return;
+    }
+    let rel = path.substring(st.folder.len() + 1, path.len());
+    let found = if (wanted(rel)) { notes_in_file(path, st.tags) } else { [] };
+    var files: [string] = [];
+    var notes: [[Note]] = [];
+    var placed = false;
+    var changed = false;
+    var i = 0;
+    while (i < st.files.len()) {
+        let f = st.files[i];
+        if (f == rel) {
+            placed = true;
+            changed = !same(st.notes[i], found);
+            if (found.len() > 0) {
+                files.push(f);
+                notes.push(found);
+            }
+        } else {
+            if (!placed && f > rel && found.len() > 0) {
+                // A file that had none: put where the order has it. One git
+                // ignores is not asked about here: it shows until a refresh.
+                files.push(rel);
+                notes.push(found);
+                placed = true;
+                changed = true;
+            }
+            files.push(f);
+            notes.push(st.notes[i]);
+        }
+        i = i + 1;
+    }
+    if (!placed && found.len() > 0) {
+        files.push(rel);
+        notes.push(found);
+        changed = true;
+    }
+    if (changed) {
+        st.files = files;
+        st.notes = notes;
+        tell("ray/refreshPanel", json.obj().field("panel", "todotree.notes").render());
+    }
+}
+
+fn same(a: [Note], b: [Note]) -> bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    var i = 0;
+    while (i < a.len()) {
+        if (a[i].line != b[i].line || a[i].text != b[i].text) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// --- what is shown ---
+
+fn tree_children(st: State, node: string) -> json.Arr {
+    var nodes = json.arr();
+    if (node == "") {
+        if (st.files.len() == 0) {
+            let said = if (st.folder == "") {
+                "No folder is open"
+            } else {
+                "No ${st.tags.join(", ")} in the project"
+            };
+            return nodes.item(json.obj().field("id", "none").field("label", said));
+        }
+        var i = 0;
+        while (i < st.files.len()) {
+            nodes = nodes.item(json.obj()
+                .field("id", "file${SEP}${st.files[i]}")
+                .field("label", st.files[i])
+                .field("detail", "${st.notes[i].len()}")
+                .field("expandable", true));
+            i = i + 1;
+        }
+    } else if (node.starts_with("file${SEP}")) {
+        let rel = node.substring("file${SEP}".len(), node.len());
+        var i = 0;
+        while (i < st.files.len()) {
+            if (st.files[i] == rel) {
+                for note in st.notes[i] {
+                    nodes = nodes.item(json.obj()
+                        .field("id", "note${SEP}${rel}${SEP}${note.line}")
+                        .field("label", note.text)
+                        .field("detail", "line ${note.line + 1}")
+                        .field("command", "todotree.open"));
+                }
+            }
+            i = i + 1;
+        }
+    }
+    nodes
+}
+
+fn list_text(st: State, under: string) -> string {
+    var lines: [string] = [];
+    var i = 0;
+    while (i < st.files.len()) {
+        let f = st.files[i];
+        if (under == ""
+            || f == under
+            || f.starts_with("${under}/")
+            || (under.ends_with("/") && f.starts_with(under))) {
+            for note in st.notes[i] {
+                if (lines.len() < 500) {
+                    lines.push("${f}:${note.line + 1}: ${note.text}");
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (lines.len() == 0) {
+        return "No ${st.tags.join(", ")} notes${if (under == "") { "" } else { " under ${under}" }}.";
+    }
+    if (lines.len() == 500) {
+        lines.push("(only the first 500)");
+    }
+    lines.join("\n")
+}
+
+// --- the wire ---
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}

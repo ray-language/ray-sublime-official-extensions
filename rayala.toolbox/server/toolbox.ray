@@ -1,0 +1,766 @@
+// The color and regex tools' service: an extension's own program, in
+// raylang, built with `ray build --native` (make example-extension).
+//
+//   ray/hover                 a color under the pointer (#f80, #ff8800cc,
+//                             rgb(), hsl()): a sample of it, and the same
+//                             color written the other ways
+//   toolbox.convert_color     the color at the caret rewritten as hex,
+//                             rgb() or hsl(), chosen from a list
+//   the panel toolbox.regex   a page (ui/regex.html) where a regular
+//                             expression is tried against the selection,
+//                             or the whole file when nothing is selected.
+//                             The service hands the page the text and marks
+//                             in the editor what the page says matched.
+//
+// Colors are worked out in whole numbers: hue in degrees, the rest in
+// thousandths.
+
+import std/io;
+import std/json;
+
+struct State {
+    next_id: int,
+    waiting: Map<int, Waiting>,
+    // The regex page is up, and what it was last handed.
+    panel_up: bool,
+    path: string,
+    whole: bool,
+    // Where the caret last rested, for a page that comes up later.
+    sel_path: string,
+    sel: json.Json,
+    // The file with matches marked.
+    marked: string,
+}
+
+struct Waiting {
+    purpose: string,
+    path: string,
+    line: int,
+    col: int,
+    start: int,
+    end: int,
+}
+
+// A color found in a line: red, green and blue to 255, alpha in
+// thousandths, where it stands (characters, end exclusive) and how it was
+// written.
+pub struct Color {
+    r: int,
+    g: int,
+    b: int,
+    a: int,
+    start: int,
+    end: int,
+    form: string,
+}
+
+const MAX_SUBJECT: int = 200000;
+
+const MAX_MARKS: int = 1000;
+
+const MAX_LINE: int = 4000;
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        next_id: 1,
+        waiting: Map.new(),
+        panel_up: false,
+        path: "",
+        whole: false,
+        sel_path: "",
+        sel: json.Json.JNull,
+        marked: ""
+    };
+    var running = true;
+    while (running) {
+        match (io.read(65536)) {
+            Option.Some(chunk) => {
+                buf = buf + chunk;
+            },
+            Option.None => {
+                running = false;
+            },
+        }
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (st.waiting.get(asked)) {
+            Option.Some(w) => {
+                st.waiting.remove(asked);
+                let failed = json.member(msg, "error").is_some();
+                answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull), failed);
+            },
+            Option.None => { },
+        }
+        return;
+    }
+    let path = json.get_string(params, "path").unwrap_or("");
+    if (method == "initialize") {
+        reply(id, "{\"capabilities\": {}}");
+    } else if (method == "ray/hover") {
+        reply(
+            id,
+            hover_of(
+                json.get_string(params, "line_text").unwrap_or(""),
+                json.get_int(params, "character").unwrap_or(0)
+            )
+        );
+    } else if (method == "ray/runCommand") {
+        reply(id, "null");
+        let context = json.member(params, "context").unwrap_or(json.Json.JNull);
+        let start = json.member(
+            json.member(context, "selection").unwrap_or(json.Json.JNull),
+            "start"
+        );
+        let file = json.get_string(context, "path").unwrap_or("");
+        if (json.get_string(params, "command").unwrap_or("") != "toolbox.convert_color") {
+            return;
+        }
+        if (file == "" || start.is_none()) {
+            note("Color: put the caret in a color, in a file");
+            return;
+        }
+        let from = start.unwrap_or(json.Json.JNull);
+        ask(
+            st,
+            "ray/readFile",
+            json.obj().field("path", file).render(),
+            Waiting {
+                purpose: "convert",
+                path: file,
+                line: json.get_int(from, "line").unwrap_or(0),
+                col: json.get_int(from, "character").unwrap_or(0),
+                start: 0,
+                end: 0
+            }
+        );
+    } else if (method == "ray/didChangeSelection") {
+        st.sel_path = path;
+        st.sel = json.member(params, "selection").unwrap_or(json.Json.JNull);
+        if (st.panel_up) {
+            hand_subject(st);
+        }
+    } else if (method == "ray/didChange") {
+        if (st.panel_up && st.whole && path == st.path) {
+            read_whole(st, path);
+        }
+    } else if (method == "ray/viewMessage") {
+        if (json.get_string(params, "panel").unwrap_or("") == "toolbox.regex") {
+            page_said(st, json.member(params, "message").unwrap_or(json.Json.JNull));
+        }
+    } else if (method == "ray/activate" || method == "initialized") {
+        // Nothing until something is asked.
+    } else if (method == "shutdown") {
+        reply(id, "null");
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
+    if (w.purpose == "convert") {
+        if (failed) {
+            note("Color: ${w.path} could not be read");
+            return;
+        }
+        let lines = json.get_string(result, "text").unwrap_or("").split("\n");
+        let found = if (w.line < lines.len()) {
+            color_at(lines[w.line], w.col)
+        } else {
+            Option.None
+        };
+        match (found) {
+            Option.Some(c) => {
+                var items = json.arr();
+                for form in ["hex", "rgb", "hsl"] {
+                    if (form != c.form) {
+                        items = items.item(json.obj()
+                            .field("label", written(c, form))
+                            .field("detail", form));
+                    }
+                }
+                ask(
+                    st,
+                    "ray/quickPick",
+                    json.obj()
+                        .field("title", "Write ${written(c, c.form)} as")
+                        .field("items", items)
+                        .render(),
+                    Waiting {
+                        purpose: "chosen",
+                        path: w.path,
+                        line: w.line,
+                        col: 0,
+                        start: c.start,
+                        end: c.end
+                    }
+                );
+            },
+            Option.None => note("Color: the caret is not in a color (#hex, rgb() or hsl())"),
+        }
+    } else if (w.purpose == "chosen") {
+        let label = json.get_string(result, "label").unwrap_or("");
+        if (failed || label == "") {
+            return;
+        }
+        let range = json.obj()
+            .field("start", json.obj().field("line", w.line).field("character", w.start))
+            .field("end", json.obj().field("line", w.line).field("character", w.end));
+        ask(
+            st,
+            "ray/applyEdits",
+            json.obj()
+                .field("edits", json.arr()
+                .item(json.obj().field("path", w.path).field("range", range).field("text", label)))
+                .render(),
+            Waiting { purpose: "edited", path: w.path, line: 0, col: 0, start: 0, end: 0 }
+        );
+    } else if (w.purpose == "edited") {
+        if (failed) {
+            note("Color: ${w.path} could not be changed");
+        }
+    } else if (w.purpose == "whole") {
+        // The caret has moved on to another file, or to a selection, since.
+        if (failed || !st.whole || w.path != st.path) {
+            return;
+        }
+        let text = json.get_string(result, "text").unwrap_or("");
+        let cut = text.len() > MAX_SUBJECT;
+        post_subject(
+            w.path,
+            0,
+            0,
+            if (cut) { text.substring(0, MAX_SUBJECT) } else { text },
+            true,
+            cut
+        );
+    }
+}
+
+// --- the regex page ---
+
+fn page_said(st: State, message: json.Json) -> unit {
+    let kind = json.get_string(message, "type").unwrap_or("");
+    if (kind == "ready") {
+        st.panel_up = true;
+        st.path = "";
+        hand_subject(st);
+    } else if (kind == "marks") {
+        let path = json.get_string(message, "path").unwrap_or("");
+        if (path == "" || path != st.path) {
+            return;
+        }
+        var marks = json.arr();
+        var many = 0;
+        for r in json.get_array(message, "ranges").unwrap_or([]) {
+            if (many == MAX_MARKS) {
+                break;
+            }
+            many = many + 1;
+            marks = marks.item(json.obj()
+                .field("range", r)
+                .field("style", "background")
+                .field("color", "accent")
+                .field("message", "Regex match ${many}"));
+        }
+        unmark(st, path);
+        if (many > 0) {
+            st.marked = path;
+        }
+        tell(
+            "ray/setDecorations",
+            json.obj().field("path", path).field("decorations", marks).render()
+        );
+    } else if (kind == "go") {
+        let path = json.get_string(message, "path").unwrap_or("");
+        if (path == "") {
+            return;
+        }
+        ask(
+            st,
+            "ray/showDocument",
+            json.obj()
+                .field("path", path)
+                .field("range", json.member(message, "range").unwrap_or(json.Json.JNull))
+                .render(),
+            Waiting { purpose: "shown", path: "", line: 0, col: 0, start: 0, end: 0 }
+        );
+    }
+}
+
+// What the page tries its expression against: the selection, or the whole
+// file when nothing is selected (asked for, and handed when it comes).
+fn hand_subject(st: State) -> unit {
+    if (st.sel_path == "") {
+        return;
+    }
+    let text = json.get_string(st.sel, "text").unwrap_or("");
+    let start = json.member(st.sel, "start").unwrap_or(json.Json.JNull);
+    let another = st.sel_path != st.path;
+    if (another) {
+        unmark(st, "");
+    }
+    st.path = st.sel_path;
+    if (text == "") {
+        // A caret that moves about the file the page already has changes
+        // nothing.
+        if (another || !st.whole) {
+            st.whole = true;
+            read_whole(st, st.sel_path);
+        }
+        return;
+    }
+    st.whole = false;
+    post_subject(
+        st.sel_path,
+        json.get_int(start, "line").unwrap_or(0),
+        json.get_int(start, "character").unwrap_or(0),
+        text,
+        false,
+        json.get_bool(st.sel, "truncated").unwrap_or(false)
+    );
+}
+
+fn read_whole(st: State, path: string) -> unit {
+    ask(
+        st,
+        "ray/readFile",
+        json.obj().field("path", path).render(),
+        Waiting { purpose: "whole", path: path, line: 0, col: 0, start: 0, end: 0 }
+    );
+}
+
+fn post_subject(
+    path: string,
+    line: int,
+    character: int,
+    text: string,
+    whole: bool,
+    cut: bool
+) -> unit {
+    let parts = path.split("/");
+    tell(
+        "ray/postMessage",
+        json.obj()
+            .field("panel", "toolbox.regex")
+            .field("message", json.obj()
+            .field("type", "subject")
+            .field("path", path)
+            .field("name", parts[parts.len() - 1])
+            .field("line", line)
+            .field("character", character)
+            .field("text", text)
+            .field("whole", whole)
+            .field("cut", cut))
+            .render()
+    );
+}
+
+// The marks of the file that had them go, unless it is `keep`.
+fn unmark(st: State, keep: string) -> unit {
+    if (st.marked != "" && st.marked != keep) {
+        tell(
+            "ray/setDecorations",
+            json.obj().field("path", st.marked).field("decorations", json.arr()).render()
+        );
+    }
+    if (st.marked != keep) {
+        st.marked = "";
+    }
+}
+
+// --- colors ---
+
+// The answer to a hover: the color under the pointer as a sample and in
+// every way it can be written; null where there is none.
+pub fn hover_of(line: string, character: int) -> string {
+    match (color_at(line, character)) {
+        Option.Some(c) => json.obj()
+            .field("contents", "`${written(c, "hex")}` · `${written(c, "rgb")}` · `${written(c, "hsl")}`")
+            .field("swatch", "#${hex2(c.r)}${hex2(c.g)}${hex2(c.b)}${hex2(div_round(c.a * 255, 1000))}")
+            .render(),
+        Option.None => "null",
+    }
+}
+
+pub fn color_at(line: string, character: int) -> Option<Color> {
+    for c in colors_in(line) {
+        if (character >= c.start && character <= c.end) {
+            return Option.Some(c);
+        }
+    }
+    Option.None
+}
+
+// The colors a line holds: #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(), rgba(),
+// hsl() and hsla(), with commas or spaces, an alpha after a comma or a /.
+pub fn colors_in(line: string) -> [Color] {
+    var out: [Color] = [];
+    if (line.len() > MAX_LINE) {
+        return out;
+    }
+    let b = line.to_bytes();
+    let n = b.len();
+    var i = 0;
+    while (i < n) {
+        let before_ok = i == 0 || !(wordy(b[i - 1]) || b[i - 1] == 38);
+        if (b[i] == 35 && before_ok) {
+            var j = i + 1;
+            while (j < n && hex_of(b[j]) >= 0) {
+                j = j + 1;
+            }
+            let many = j - i - 1;
+            if ((many == 3 || many == 4 || many == 6 || many == 8) && (j == n || !wordy(b[j]))) {
+                var v: [int] = [];
+                var k = i + 1;
+                while (k < j) {
+                    if (many <= 4) {
+                        v.push(hex_of(b[k]) * 17);
+                        k = k + 1;
+                    } else {
+                        v.push(hex_of(b[k]) * 16 + hex_of(b[k + 1]));
+                        k = k + 2;
+                    }
+                }
+                out.push(
+                    Color {
+                        r: v[0],
+                        g: v[1],
+                        b: v[2],
+                        a: if (v.len() == 4) { div_round(v[3] * 1000, 255) } else { 1000 },
+                        start: chars_to(b, i),
+                        end: chars_to(b, j),
+                        form: "hex"
+                    }
+                );
+                i = j;
+                continue;
+            }
+        } else if ((b[i] == 114 || b[i] == 82 || b[i] == 104 || b[i] == 72) && before_ok) {
+            // r or h: rgb( rgba( hsl( hsla(
+            let rest = from_utf8(b.sub_bytes(i, if (i + 80 < n) { i + 80 } else { n })).unwrap_or(
+                ""
+            );
+            let lower = rest.to_lower();
+            var name = "";
+            for candidate in ["rgba(", "rgb(", "hsla(", "hsl("] {
+                if (name == "" && lower.starts_with(candidate)) {
+                    name = candidate;
+                }
+            }
+            let closing = lower.index_of(")").unwrap_or(-1);
+            if (name != "" && closing > 0) {
+                match (function_color(name, lower.substring(name.len(), closing))) {
+                    Option.Some(c) => {
+                        c.start = chars_to(b, i);
+                        c.end = c.start + closing + 1;
+                        out.push(c);
+                        i = i + closing + 1;
+                        continue;
+                    },
+                    Option.None => { },
+                }
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+// What stands between the brackets of rgb() or hsl(), as a color.
+fn function_color(name: string, inner: string) -> Option<Color> {
+    var parts: [string] = [];
+    for piece in inner.replace(",", " ").replace("/", " ").split(" ") {
+        if (piece.trim() != "") {
+            parts.push(piece.trim());
+        }
+    }
+    if (parts.len() != 3 && parts.len() != 4) {
+        return Option.None;
+    }
+    var v: [int] = [];
+    for part in parts {
+        let m = milli(part);
+        if (m < 0) {
+            return Option.None;
+        }
+        v.push(m);
+    }
+    // Alpha: a share of one, or a percentage.
+    var a = 1000;
+    if (parts.len() == 4) {
+        a = if (parts[3].ends_with("%")) { v[3] / 100 } else { v[3] };
+        a = if (a > 1000) { 1000 } else { a };
+    }
+    if (name.starts_with("rgb")) {
+        var rgb: [int] = [];
+        var i = 0;
+        while (i < 3) {
+            // A number to 255, or a percentage of it.
+            let c = if (parts[i].ends_with("%")) {
+                div_round(v[i] * 255, 100000)
+            } else {
+                div_round(v[i], 1000)
+            };
+            rgb.push(if (c > 255) { 255 } else { c });
+            i = i + 1;
+        }
+        return Option.Some(
+            Color { r: rgb[0], g: rgb[1], b: rgb[2], a: a, start: 0, end: 0, form: "rgb" }
+        );
+    }
+    if (!parts[1].ends_with("%") || !parts[2].ends_with("%") || v[1] > 100000 || v[2] > 100000) {
+        return Option.None;
+    }
+    let rgb = hsl_to_rgb(div_round(v[0], 1000) % 360, v[1] / 100, v[2] / 100);
+    Option.Some(Color { r: rgb[0], g: rgb[1], b: rgb[2], a: a, start: 0, end: 0, form: "hsl" })
+}
+
+// A number written with a point, in thousandths: "0.5" is 500, "50%" is
+// 50000, "120deg" is 120000. -1 for what is not one.
+pub fn milli(said: string) -> int {
+    var text = said;
+    for unit in ["%", "deg"] {
+        if (text.ends_with(unit)) {
+            text = text.substring(0, text.len() - unit.len());
+        }
+    }
+    let b = text.to_bytes();
+    if (b.len() == 0 || b.len() > 12) {
+        return -1;
+    }
+    var whole = 0;
+    var frac = 0;
+    var scale = 1000;
+    var point = false;
+    var digits = 0;
+    var i = 0;
+    while (i < b.len()) {
+        let c = b[i];
+        if (c == 46 && !point) {
+            point = true;
+        } else if (c >= 48 && c <= 57) {
+            digits = digits + 1;
+            if (!point) {
+                whole = whole * 10 + (c - 48);
+            } else if (scale > 1) {
+                scale = scale / 10;
+                frac = frac + (c - 48) * scale;
+            }
+        } else {
+            return -1;
+        }
+        i = i + 1;
+    }
+    if (digits == 0) { -1 } else { whole * 1000 + frac }
+}
+
+// A color written one way: "hex", "rgb" or "hsl"; with its alpha when it is
+// not solid.
+pub fn written(c: Color, form: string) -> string {
+    if (form == "hex") {
+        let alpha = if (c.a < 1000) { hex2(div_round(c.a * 255, 1000)) } else { "" };
+        return "#${hex2(c.r)}${hex2(c.g)}${hex2(c.b)}${alpha}";
+    }
+    if (form == "rgb") {
+        if (c.a < 1000) {
+            return "rgba(${c.r}, ${c.g}, ${c.b}, ${share(c.a)})";
+        }
+        return "rgb(${c.r}, ${c.g}, ${c.b})";
+    }
+    let hsl = rgb_to_hsl(c.r, c.g, c.b);
+    if (c.a < 1000) {
+        return "hsla(${hsl[0]}, ${hsl[1]}%, ${hsl[2]}%, ${share(c.a)})";
+    }
+    "hsl(${hsl[0]}, ${hsl[1]}%, ${hsl[2]}%)"
+}
+
+// Thousandths as a share of one, to two places: 500 is 0.5, 1000 is 1.
+fn share(a: int) -> string {
+    let hundredths = div_round(a, 10);
+    if (hundredths >= 100) {
+        return "1";
+    }
+    if (hundredths % 10 == 0) {
+        return "0.${hundredths / 10}".replace("0.0", "0");
+    }
+    if (hundredths < 10) { "0.0${hundredths}" } else { "0.${hundredths}" }
+}
+
+// Hue in degrees, saturation and lightness in whole percents.
+pub fn rgb_to_hsl(r: int, g: int, b: int) -> [int] {
+    let hi = if (r >= g && r >= b) { r } else if (g >= b) { g } else { b };
+    let lo = if (r <= g && r <= b) { r } else if (g <= b) { g } else { b };
+    let sum = hi + lo;
+    let d = hi - lo;
+    let light = div_round(sum * 100, 510);
+    if (d == 0) {
+        return [0, 0, light];
+    }
+    let sat = div_round(d * 100, if (sum <= 255) { sum } else { 510 - sum });
+    var hue = if (hi == r) {
+        div_round(60 * (g - b), d)
+    } else if (hi == g) {
+        div_round(60 * (b - r), d) + 120
+    } else {
+        div_round(60 * (r - g), d) + 240
+    };
+    hue = (hue + 360) % 360;
+    [hue, sat, light]
+}
+
+// Hue in degrees, saturation and lightness in thousandths.
+pub fn hsl_to_rgb(h: int, s: int, l: int) -> [int] {
+    let spread = if (2 * l > 1000) { 2 * l - 1000 } else { 1000 - 2 * l };
+    let c = (1000 - spread) * s / 1000;
+    let within = h % 120;
+    let x = c * (60 - if (within > 60) { within - 60 } else { 60 - within }) / 60;
+    let m = l - c / 2;
+    let sector = h / 60;
+    let rgb = if (sector == 0) {
+        [c, x, 0]
+    } else if (sector == 1) {
+        [x, c, 0]
+    } else if (sector == 2) {
+        [0, c, x]
+    } else if (sector == 3) {
+        [0, x, c]
+    } else if (sector == 4) {
+        [x, 0, c]
+    } else {
+        [c, 0, x]
+    };
+    [
+        div_round((rgb[0] + m) * 255, 1000),
+        div_round((rgb[1] + m) * 255, 1000),
+        div_round((rgb[2] + m) * 255, 1000)
+    ]
+}
+
+// a / b to the nearest whole number, b above zero.
+fn div_round(a: int, b: int) -> int {
+    if (a >= 0) { (a + b / 2) / b } else { 0 - ((0 - a + b / 2) / b) }
+}
+
+fn hex_of(c: int) -> int {
+    if (c >= 48 && c <= 57) {
+        return c - 48;
+    }
+    if (c >= 97 && c <= 102) {
+        return c - 87;
+    }
+    if (c >= 65 && c <= 70) {
+        return c - 55;
+    }
+    -1
+}
+
+fn hex2(v: int) -> string {
+    let digits = "0123456789abcdef";
+    let n = if (v < 0) { 0 } else if (v > 255) { 255 } else { v };
+    "${digits.substring(n / 16, n / 16 + 1)}${digits.substring(n % 16, n % 16 + 1)}"
+}
+
+fn wordy(c: int) -> bool {
+    (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 45
+}
+
+// How many characters stand before byte `at`.
+fn chars_to(b: bytes, at: int) -> int {
+    var count = 0;
+    var i = 0;
+    while (i < at) {
+        if (b[i] < 128 || b[i] >= 192) {
+            count = count + if (b[i] >= 240) { 2 } else { 1 };
+        }
+        i = i + 1;
+    }
+    count
+}
+
+// --- the wire ---
+
+fn ask(st: State, method: string, params: string, w: Waiting) -> unit {
+    let id = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(id, w);
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": ${quoted(method)}, \"params\": ${params}}"
+    );
+}
+
+fn note(text: string) -> unit {
+    tell("ray/showMessage", json.obj().field("message", text).render());
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}

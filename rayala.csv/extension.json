@@ -1,0 +1,30 @@
+{
+    "id": "rayala.csv",
+    "name": "CSV Viewer",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "A CSV or TSV file as a table, beside its text: sorted by a column, paged, and filtered by what you write over it.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": ["onCommand:csv.open", "onSheet:csv.table"],
+    "permissions": ["process", "files"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/csv"],
+            "macos-x86_64": ["bin/macos-x86_64/csv"],
+            "linux-x86_64": ["bin/linux-x86_64/csv"],
+            "linux-aarch64": ["bin/linux-aarch64/csv"],
+            "windows-x86_64": ["bin/windows-x86_64/csv.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/csv.exe"]
+        },
+        "dev": ["ray", "run", "server/csv.ray"]
+    },
+    "contributes": {
+        "sheets": [{ "id": "csv.table", "title": "CSV", "kind": "query" }],
+        "commands": [{ "id": "csv.open", "title": "CSV: Open as Table", "run": "service" }],
+        "menus": {
+            "tab_context": [{ "command": "csv.open", "files": ["*.csv", "*.tsv", "*.tab", "*.psv"] }],
+            "file_context": [{ "command": "csv.open", "files": ["*.csv", "*.tsv", "*.tab", "*.psv"] }],
+            "editor_context": [{ "command": "csv.open", "files": ["*.csv", "*.tsv", "*.tab", "*.psv"] }]
+        }
+    }
+}

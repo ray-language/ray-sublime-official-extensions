@@ -1,0 +1,66 @@
+{
+    "id": "rayala.toolbox",
+    "name": "Color & Regex Tools",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "A color under the pointer shown and written as hex, rgb() and hsl(), and converted at the caret; a panel where a regular expression is tried against the selection or the file, its matches marked in the editor.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": ["onPanel:toolbox.regex", "onCommand:toolbox.convert_color", "onHover"],
+    "events": ["selection", "change"],
+    "permissions": ["process"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/toolbox"],
+            "macos-x86_64": ["bin/macos-x86_64/toolbox"],
+            "linux-x86_64": ["bin/linux-x86_64/toolbox"],
+            "linux-aarch64": ["bin/linux-aarch64/toolbox"],
+            "windows-x86_64": ["bin/windows-x86_64/toolbox.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/toolbox.exe"]
+        },
+        "dev": ["ray", "run", "server/toolbox.ray"]
+    },
+    "contributes": {
+        "panels": [{ "id": "toolbox.regex", "title": "Regex", "kind": "web", "html": "ui/regex.html" }],
+        "commands": [{ "id": "toolbox.convert_color", "title": "Color: Convert at the Caret", "run": "service" }],
+        "hovers": [
+            {
+                "files": [
+                    "*.css",
+                    "*.scss",
+                    "*.sass",
+                    "*.less",
+                    "*.styl",
+                    "*.html",
+                    "*.htm",
+                    "*.vue",
+                    "*.svelte",
+                    "*.astro",
+                    "*.js",
+                    "*.jsx",
+                    "*.ts",
+                    "*.tsx",
+                    "*.json",
+                    "*.jsonc",
+                    "*.svg",
+                    "*.xml",
+                    "*.md",
+                    "*.yaml",
+                    "*.yml",
+                    "*.toml",
+                    "*.py",
+                    "*.rb",
+                    "*.go",
+                    "*.rs",
+                    "*.swift",
+                    "*.kt",
+                    "*.dart",
+                    "*.ray",
+                    "*.sublime-color-scheme",
+                    "*.sublime-theme",
+                    "*.tmTheme"
+                ]
+            }
+        ],
+        "menus": { "editor_context": ["toolbox.convert_color"] }
+    }
+}

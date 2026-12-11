@@ -1,0 +1,47 @@
+{
+    "id": "rayala.todotree",
+    "name": "TODO Tree",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "The project's TODO, FIXME, HACK and XXX notes in a panel, by file; a note clicked opens it. Follows .gitignore, keeps up as files are saved, and lists them for the agent.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": ["onPanel:todotree.notes", "onCommand:todotree.refresh", "onTool:todo_list"],
+    "events": ["settings", "save"],
+    "permissions": ["process", "files"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/todotree"],
+            "macos-x86_64": ["bin/macos-x86_64/todotree"],
+            "linux-x86_64": ["bin/linux-x86_64/todotree"],
+            "linux-aarch64": ["bin/linux-aarch64/todotree"],
+            "windows-x86_64": ["bin/windows-x86_64/todotree.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/todotree.exe"]
+        },
+        "dev": ["ray", "run", "server/todotree.ray"]
+    },
+    "contributes": {
+        "panels": [{ "id": "todotree.notes", "title": "TODOs", "kind": "tree" }],
+        "commands": [
+            { "id": "todotree.refresh", "title": "TODO Tree: Refresh", "run": "service" },
+            { "id": "todotree.open", "title": "TODO Tree: Go to Note", "run": "service" }
+        ],
+        "settings": {
+            "todotree.tags": {
+                "type": "string",
+                "default": "TODO, FIXME, HACK, XXX",
+                "description": "The words that mark a note, separated by commas. They match as whole words, in capitals as written."
+            }
+        },
+        "tools": [
+            {
+                "name": "todo_list",
+                "description": "The TODO, FIXME, HACK and XXX notes left in the project's files: file, line and text.",
+                "read_only": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string", "description": "Optional: only files under this path, relative to the project" } }
+                }
+            }
+        ]
+    }
+}

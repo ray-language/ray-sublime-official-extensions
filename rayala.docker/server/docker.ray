@@ -1,0 +1,1033 @@
+// Docker's service: an extension's own program, in raylang, built with
+// `ray build --native` (make example-extension). It asks the docker command
+// line, and nothing else, for everything.
+//
+//   the panel docker.items    the containers (the running ones first) and
+//                             the images; one clicked offers what can be
+//                             done with it, in a list
+//   a container               start, stop, restart, its logs in a buffer or
+//                             followed in the Output panel, its details,
+//                             docker inspect in a buffer, remove (asked
+//                             twice)
+//   an image                  its details, docker inspect, remove (asked
+//                             twice)
+//
+// The lists are asked again after anything is done, and every so often once
+// the panel has been drawn (docker.refresh_seconds), the panel told only
+// when they are not what they were.
+//
+// Every docker runs in a fiber, so that a slow daemon holds nothing up.
+// Only the loop writes to stdout, and no fiber calls a closure made in the
+// function that spawned it (findings #584).
+
+import std/io;
+import std/json;
+import std/process;
+import std/time;
+
+struct State {
+    cmd: [string],
+    refresh_ms: int,
+    log_lines: int,
+    next_id: int,
+    next_job: int,
+    waiting: Map<int, Waiting>,
+    events: Channel<Event>,
+    // What docker last said there is.
+    conts: [Cont],
+    images: [Img],
+    error: string,
+    loaded: bool,
+    fetching: bool,
+    again: bool,
+    fetched_at: int,
+    // The panel has been drawn: the lists are kept fresh from then on.
+    watched: bool,
+    parked: [Parked],
+    // The logs being followed.
+    follow: Option<process.Proc>,
+    follow_name: string,
+    partial: string,
+}
+
+struct Event {
+    input: Option<bytes>,
+    listing: Option<Listing>,
+    done: Option<Done>,
+    chunk: Option<bytes>,
+    // The followed logs ended.
+    ended: bool,
+}
+
+struct Cont {
+    id: string,
+    name: string,
+    image: string,
+    state: string,
+    status: string,
+    ports: string,
+    age: string,
+    project: string,
+}
+
+struct Img {
+    id: string,
+    name: string,
+    size: string,
+    age: string,
+}
+
+struct Listing {
+    conts: [Cont],
+    images: [Img],
+    error: string,
+}
+
+// A docker that ended: what it was for ("act", "logs", "inspect"), what to
+// call it, and what it wrote (why it failed, when it did).
+struct Done {
+    kind: string,
+    title: string,
+    token: string,
+    ok: bool,
+    text: string,
+}
+
+struct Waiting {
+    purpose: string,
+    kind: string,
+    id: string,
+    name: string,
+}
+
+struct Parked {
+    id: json.Json,
+    method: string,
+    params: json.Json,
+}
+
+const SEP: string = "\u{1}";
+
+const OUTPUT_CAP: int = 16777216;
+
+const LINES_A_TICK: int = 200;
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        cmd: ["docker"],
+        refresh_ms: 15000,
+        log_lines: 1000,
+        next_id: 1,
+        next_job: 1,
+        waiting: Map.new(),
+        events: Channel.new(),
+        conts: [],
+        images: [],
+        error: "",
+        loaded: false,
+        fetching: false,
+        again: false,
+        fetched_at: 0,
+        watched: false,
+        parked: [],
+        follow: Option.None,
+        follow_name: "",
+        partial: ""
+    };
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(
+                events,
+                Event {
+                    input: chunk,
+                    listing: Option.None,
+                    done: Option.None,
+                    chunk: Option.None,
+                    ended: false
+                }
+            );
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 500);
+        var draining = true;
+        var lines = 0;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    if (ev.listing.is_some()) {
+                        listed(
+                            st,
+                            ev.listing.unwrap_or(Listing { conts: [], images: [], error: "" })
+                        );
+                    } else if (ev.done.is_some()) {
+                        finished(
+                            st,
+                            ev.done.unwrap_or(
+                                Done { kind: "", title: "", token: "", ok: false, text: "" }
+                            )
+                        );
+                    } else if (ev.chunk.is_some()) {
+                        lines = lines + followed(st, ev.chunk.unwrap_or(bytes_of(nothing)));
+                        // A container that writes without end must not keep
+                        // the loop from what the editor says.
+                        draining = lines < LINES_A_TICK;
+                    } else if (ev.ended) {
+                        follow_ended(st);
+                    } else {
+                        match (ev.input) {
+                            Option.Some(chunk) => {
+                                buf = buf + chunk;
+                            },
+                            Option.None => {
+                                running = false;
+                            },
+                        }
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        if (st.watched
+            && st.refresh_ms > 0
+            && !st.fetching
+            && time.now() - st.fetched_at >= st.refresh_ms) {
+            start_fetch(st);
+        }
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        stop_follow(st);
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    stop_follow(st);
+    0
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (st.waiting.get(asked)) {
+            Option.Some(w) => {
+                st.waiting.remove(asked);
+                if (json.member(msg, "error").is_none()) {
+                    answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull));
+                }
+            },
+            Option.None => { },
+        }
+        return;
+    }
+    if (method == "initialize") {
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        reply(id, "{\"capabilities\": {}}");
+    } else if (method == "ray/didChangeSettings") {
+        let before = st.cmd.join(" ");
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        if (st.cmd.join(" ") != before && st.loaded) {
+            start_fetch(st);
+        }
+    } else if (method == "ray/treeChildren" || method == "ray/runCommand") {
+        if (method == "ray/runCommand") {
+            reply(id, "null");
+            let command = json.get_string(params, "command").unwrap_or("");
+            if (command == "docker.refresh") {
+                start_fetch(st);
+                return;
+            }
+            if (command == "docker.stop_logs") {
+                stop_follow(st);
+                return;
+            }
+        } else {
+            st.watched = true;
+        }
+        if (st.loaded) {
+            serve(st, id, method, params);
+        } else {
+            st.parked.push(Parked { id: id, method: method, params: params });
+            start_fetch(st);
+        }
+    } else if (method == "ray/cancelProgress") {
+        if (json.get_string(params, "token").unwrap_or("") == "docker-logs") {
+            stop_follow(st);
+        }
+    } else if (method == "ray/activate" || method == "initialized") {
+        // Nothing until something is asked.
+    } else if (method == "shutdown") {
+        reply(id, "null");
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+fn take_settings(st: State, settings: json.Json) -> unit {
+    let cmd = words(json.get_string(settings, "docker.command").unwrap_or(""));
+    st.cmd = if (cmd.len() == 0) { ["docker"] } else { cmd };
+    let seconds = json.get_int(settings, "docker.refresh_seconds").unwrap_or(15);
+    st.refresh_ms = if (seconds <= 0) { 0 } else if (seconds < 2) { 2000 } else { seconds * 1000 };
+    let lines = json.get_int(settings, "docker.log_lines").unwrap_or(1000);
+    st.log_lines = if (lines < 1) { 1 } else if (lines > 100000) { 100000 } else { lines };
+}
+
+// A program and its arguments, as the setting has them: split at spaces.
+pub fn words(said: string) -> [string] {
+    var out: [string] = [];
+    for part in said.split(" ") {
+        if (part.trim() != "") {
+            out.push(part.trim());
+        }
+    }
+    out
+}
+
+fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
+    if (method == "ray/treeChildren") {
+        reply(
+            id,
+            json.obj()
+                .field("nodes", tree_children(st, json.get_string(params, "node").unwrap_or("")))
+                .render()
+        );
+        return;
+    }
+    let command = json.get_string(params, "command").unwrap_or("");
+    let node = json.get_string(json.member(params, "context").unwrap_or(json.Json.JNull), "node")
+        .unwrap_or("");
+    if (st.error != "") {
+        note("Docker: ${st.error}");
+        return;
+    }
+    if (command == "docker.container") {
+        if (node.starts_with("c${SEP}")) {
+            offer_container(st, node.substring(2, node.len()));
+            return;
+        }
+        // From the palette: which one first.
+        var items = json.arr();
+        for c in st.conts {
+            items = items.item(json.obj()
+                .field("label", c.name)
+                .field("detail", "${c.image} · ${c.status}")
+                .field("id", c.id));
+        }
+        if (st.conts.len() == 0) {
+            note("Docker: there are no containers");
+            return;
+        }
+        ask(
+            st,
+            "ray/quickPick",
+            json.obj().field("title", "Container").field("items", items).render(),
+            Waiting { purpose: "which", kind: "container", id: "", name: "" }
+        );
+    } else if (command == "docker.image") {
+        if (node.starts_with("i${SEP}")) {
+            offer_image(st, node.substring(2, node.len()));
+            return;
+        }
+        var items = json.arr();
+        for i in st.images {
+            items = items.item(json.obj()
+                .field("label", i.name)
+                .field("detail", "${i.size} · ${i.age}")
+                .field("id", i.id));
+        }
+        if (st.images.len() == 0) {
+            note("Docker: there are no images");
+            return;
+        }
+        ask(
+            st,
+            "ray/quickPick",
+            json.obj().field("title", "Image").field("items", items).render(),
+            Waiting { purpose: "which", kind: "image", id: "", name: "" }
+        );
+    }
+}
+
+// --- what there is ---
+
+fn start_fetch(st: State) -> unit {
+    if (st.fetching) {
+        st.again = true;
+        return;
+    }
+    st.fetching = true;
+    let cmd = st.cmd;
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        send(
+            events,
+            Event {
+                input: Option.None,
+                listing: Option.Some(fetch(cmd)),
+                done: Option.None,
+                chunk: Option.None,
+                ended: false
+            }
+        );
+    });
+}
+
+fn listed(st: State, found: Listing) -> unit {
+    let before = signature(st);
+    let first = !st.loaded;
+    st.conts = found.conts;
+    st.images = found.images;
+    st.error = found.error;
+    st.loaded = true;
+    st.fetching = false;
+    st.fetched_at = time.now();
+    if (st.again) {
+        st.again = false;
+        start_fetch(st);
+    }
+    let parked = st.parked;
+    st.parked = [];
+    for p in parked {
+        serve(st, p.id, p.method, p.params);
+    }
+    if (!first && signature(st) != before) {
+        tell("ray/refreshPanel", json.obj().field("panel", "docker.items").render());
+    }
+}
+
+// What the panel shows, as one text: it is told only when this changes.
+fn signature(st: State) -> string {
+    var parts: [string] = [st.error];
+    for c in st.conts {
+        parts.push("${c.id} ${c.name} ${c.state} ${c.status} ${c.ports}");
+    }
+    for i in st.images {
+        parts.push("${i.id} ${i.name} ${i.size}");
+    }
+    parts.join("\n")
+}
+
+// One docker, run to its end: whether it went well, what it wrote, and why
+// it did not.
+fn docker(cmd: [string], args: [string], timeout: int, merged: bool) -> (bool, string, string) {
+    var all: [string] = [];
+    var i = 1;
+    while (i < cmd.len()) {
+        all.push(cmd[i]);
+        i = i + 1;
+    }
+    for a in args {
+        all.push(a);
+    }
+    var c = process.cmd(cmd[0], all).timeout_ms(timeout).max_output(OUTPUT_CAP);
+    if (merged) {
+        c = c.merge_output();
+    }
+    match (c.run()) {
+        Result.Ok(got) => {
+            let out = from_utf8(got.stdout).unwrap_or("");
+            if (got.timed_out) {
+                return (false, out, "${cmd[0]} did not answer in ${timeout / 1000} s");
+            }
+            match (got.exit) {
+                process.Exit.Code(0) => (true, out, ""),
+                _ => {
+                    let said = from_utf8(got.stderr).unwrap_or("").trim();
+                    let why = if (said == "") { out.trim() } else { said };
+                    (
+                        false,
+                        out,
+                        if (why == "") { "${cmd[0]} ${args[0]} failed" } else { last_line(why) }
+                    )
+                },
+            }
+        },
+        Result.Err(e) => (false, "", "${cmd[0]} could not be run: ${e}"),
+    }
+}
+
+// The last line that says something: where docker puts why.
+fn last_line(text: string) -> string {
+    var last = "";
+    for line in text.split("\n") {
+        if (line.trim() != "") {
+            last = line.trim();
+        }
+    }
+    last
+}
+
+fn fetch(cmd: [string]) -> Listing {
+    let ps = docker(cmd, ["ps", "--all", "--no-trunc", "--format", "{{json .}}"], 8000, false);
+    if (!ps.0) {
+        return Listing { conts: [], images: [], error: ps.2 };
+    }
+    let images = docker(cmd, ["images", "--format", "{{json .}}"], 8000, false);
+    if (!images.0) {
+        return Listing { conts: [], images: [], error: images.2 };
+    }
+    Listing { conts: containers_of(ps.1), images: images_of(images.1), error: "" }
+}
+
+// `docker ps --format '{{json .}}'`: an object a line. The running ones
+// first, then by name.
+pub fn containers_of(text: string) -> [Cont] {
+    var out: [Cont] = [];
+    for line in text.split("\n") {
+        if (line.trim() == "") {
+            continue;
+        }
+        let j = json.parse(line).unwrap_or(json.Json.JNull);
+        let id = json.get_string(j, "ID").unwrap_or("");
+        if (id == "") {
+            continue;
+        }
+        out.push(
+            Cont {
+                id: id,
+                name: json.get_string(j, "Names").unwrap_or(id),
+                image: json.get_string(j, "Image").unwrap_or(""),
+                state: json.get_string(j, "State").unwrap_or(""),
+                status: json.get_string(j, "Status").unwrap_or(""),
+                ports: json.get_string(j, "Ports").unwrap_or(""),
+                age: json.get_string(j, "RunningFor").unwrap_or(""),
+                project: label_of(json.get_string(j, "Labels").unwrap_or(""), "com.docker.compose.project")
+            }
+        );
+    }
+    sort_by(out, fn(a: Cont, b: Cont) -> bool {
+        let ra = a.state == "running";
+        let rb = b.state == "running";
+        if (ra != rb) { ra } else { a.name < b.name }
+    })
+}
+
+// A label's value in docker's "a=1,b=2".
+pub fn label_of(labels: string, name: string) -> string {
+    for pair in labels.split(",") {
+        if (pair.starts_with("${name}=")) {
+            return pair.substring(name.len() + 1, pair.len());
+        }
+    }
+    ""
+}
+
+pub fn images_of(text: string) -> [Img] {
+    var out: [Img] = [];
+    for line in text.split("\n") {
+        if (line.trim() == "") {
+            continue;
+        }
+        let j = json.parse(line).unwrap_or(json.Json.JNull);
+        let id = json.get_string(j, "ID").unwrap_or("");
+        if (id == "") {
+            continue;
+        }
+        let repo = json.get_string(j, "Repository").unwrap_or("<none>");
+        let tag = json.get_string(j, "Tag").unwrap_or("<none>");
+        out.push(
+            Img {
+                id: id,
+                name: if (tag == "<none>") { repo } else { "${repo}:${tag}" },
+                size: json.get_string(j, "Size").unwrap_or(""),
+                age: json.get_string(j, "CreatedSince").unwrap_or("")
+            }
+        );
+    }
+    sort_by(out, fn(a: Img, b: Img) -> bool {
+        a.name < b.name
+    })
+}
+
+fn tree_children(st: State, node: string) -> json.Arr {
+    var nodes = json.arr();
+    if (node == "") {
+        if (st.error != "") {
+            return nodes
+                .item(json.obj().field("id", "error").field("label", st.error))
+                .item(json.obj()
+                .field("id", "retry")
+                .field("label", "Ask again")
+                .field("command", "docker.refresh"));
+        }
+        var up = 0;
+        for c in st.conts {
+            if (c.state == "running") {
+                up = up + 1;
+            }
+        }
+        return nodes
+            .item(json.obj()
+            .field("id", "containers")
+            .field("label", "Containers")
+            .field("detail", "${up} running of ${st.conts.len()}")
+            .field("expandable", st.conts.len() > 0))
+            .item(json.obj()
+            .field("id", "images")
+            .field("label", "Images")
+            .field("detail", "${st.images.len()}")
+            .field("expandable", st.images.len() > 0));
+    }
+    if (node == "containers") {
+        for c in st.conts {
+            let mark = if (c.state == "running") { "●" } else { "○" };
+            let group = if (c.project == "") { "" } else { " · ${c.project}" };
+            nodes = nodes.item(json.obj()
+                .field("id", "c${SEP}${c.id}")
+                .field("label", "${mark} ${c.name}")
+                .field("detail", "${c.image} · ${c.status}${group}")
+                .field("command", "docker.container"));
+        }
+    } else if (node == "images") {
+        for i in st.images {
+            nodes = nodes.item(json.obj()
+                .field("id", "i${SEP}${i.id}")
+                .field("label", i.name)
+                .field("detail", "${i.size} · ${i.age}")
+                .field("command", "docker.image"));
+        }
+    }
+    nodes
+}
+
+// --- what can be done ---
+
+fn choice(label: string, action: string) -> json.Obj {
+    json.obj().field("label", label).field("action", action)
+}
+
+fn offer_container(st: State, id: string) -> unit {
+    for c in st.conts {
+        if (c.id == id) {
+            var items = json.arr();
+            if (c.state == "running") {
+                items = items
+                    .item(choice("Logs", "logs"))
+                    .item(choice("Follow the Logs in the Output Panel", "follow"))
+                    .item(choice("Stop", "stop"))
+                    .item(choice("Restart", "restart"));
+            } else {
+                items = items.item(choice("Start", "start")).item(choice("Logs", "logs"));
+            }
+            items = items.item(choice("Details", "details")).item(choice("Inspect", "inspect"));
+            if (c.state != "running") {
+                items = items.item(choice("Remove…", "remove"));
+            }
+            ask(
+                st,
+                "ray/quickPick",
+                json.obj().field("title", "${c.name} (${c.status})").field("items", items).render(),
+                Waiting { purpose: "act", kind: "container", id: c.id, name: c.name }
+            );
+            return;
+        }
+    }
+    note("Docker: that container is no longer there");
+    start_fetch(st);
+}
+
+fn offer_image(st: State, id: string) -> unit {
+    for i in st.images {
+        if (i.id == id) {
+            ask(
+                st,
+                "ray/quickPick",
+                json.obj()
+                    .field("title", i.name)
+                    .field("items", json.arr()
+                    .item(choice("Details", "details"))
+                    .item(choice("Inspect", "inspect"))
+                    .item(choice("Remove…", "remove")))
+                    .render(),
+                Waiting { purpose: "act", kind: "image", id: i.id, name: i.name }
+            );
+            return;
+        }
+    }
+    note("Docker: that image is no longer there");
+    start_fetch(st);
+}
+
+fn answered(st: State, w: Waiting, result: json.Json) -> unit {
+    if (w.purpose == "which") {
+        let id = json.get_string(result, "id").unwrap_or("");
+        if (id != "" && w.kind == "container") {
+            offer_container(st, id);
+        } else if (id != "") {
+            offer_image(st, id);
+        }
+        return;
+    }
+    let action = json.get_string(result, "action").unwrap_or("");
+    if (w.purpose == "sure") {
+        if (action == "remove") {
+            let verb = if (w.kind == "image") { "rmi" } else { "rm" };
+            start_job(st, "act", "remove ${w.name}", [verb, w.id], 60000, false);
+        }
+        return;
+    }
+    if (w.purpose != "act" || action == "") {
+        return;
+    }
+    if (action == "start" || action == "stop" || action == "restart") {
+        start_job(st, "act", "${action} ${w.name}", [action, w.id], 90000, false);
+    } else if (action == "logs") {
+        start_job(st, "logs", w.name, ["logs", "--tail", "${st.log_lines}", w.id], 30000, true);
+    } else if (action == "follow") {
+        start_follow(st, w.id, w.name);
+    } else if (action == "inspect") {
+        start_job(st, "inspect", w.name, ["inspect", w.id], 30000, false);
+    } else if (action == "details") {
+        show_details(st, w);
+    } else if (action == "remove") {
+        let warning = if (w.kind == "image") {
+            "Remove the image ${w.name}"
+        } else {
+            "Remove ${w.name}, and what it wrote outside its volumes"
+        };
+        ask(
+            st,
+            "ray/quickPick",
+            json.obj()
+                .field("title", "Remove ${w.name}? It cannot be undone")
+                .field("items", json.arr().item(choice("Keep It", "keep")).item(choice(warning, "remove")))
+                .render(),
+            Waiting { purpose: "sure", kind: w.kind, id: w.id, name: w.name }
+        );
+    }
+}
+
+fn pair(name: string, value: string) -> json.Obj {
+    json.obj().field("name", name).field("value", value)
+}
+
+fn show_details(st: State, w: Waiting) -> unit {
+    var fields = json.arr();
+    if (w.kind == "container") {
+        for c in st.conts {
+            if (c.id == w.id) {
+                fields = fields
+                    .item(pair("name", c.name))
+                    .item(pair("image", c.image))
+                    .item(pair("state", c.state))
+                    .item(pair("status", c.status))
+                    .item(pair("ports", c.ports))
+                    .item(pair("created", c.age))
+                    .item(pair("compose project", c.project))
+                    .item(pair("id", c.id));
+            }
+        }
+    } else {
+        for i in st.images {
+            if (i.id == w.id) {
+                fields = fields
+                    .item(pair("name", i.name))
+                    .item(pair("size", i.size))
+                    .item(pair("created", i.age))
+                    .item(pair("id", i.id));
+            }
+        }
+    }
+    tell("ray/showDetail", json.obj().field("title", w.name).field("fields", fields).render());
+}
+
+// A docker that takes a while, in a fiber; the loop hears when it ends.
+fn start_job(
+    st: State,
+    kind: string,
+    title: string,
+    args: [string],
+    timeout: int,
+    merged: bool
+) -> unit {
+    let token = "docker-${st.next_job}";
+    st.next_job = st.next_job + 1;
+    tell(
+        "ray/progress",
+        json.obj()
+            .field("token", token)
+            .field("title", if (kind == "act") { "docker ${title}" } else { "docker ${kind} ${title}" })
+            .render()
+    );
+    let cmd = st.cmd;
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        let got = docker(cmd, args, timeout, merged);
+        send(
+            events,
+            Event {
+                input: Option.None,
+                listing: Option.None,
+                done: Option.Some(
+                    Done {
+                        kind: kind,
+                        title: title,
+                        token: token,
+                        ok: got.0,
+                        text: if (got.0) { got.1 } else { got.2 }
+                    }
+                ),
+                chunk: Option.None,
+                ended: false
+            }
+        );
+    });
+}
+
+fn finished(st: State, d: Done) -> unit {
+    tell("ray/progress", json.obj().field("token", d.token).field("done", true).render());
+    if (!d.ok) {
+        note(
+            "Docker: ✗ ${if (d.kind == "act") { d.title } else { "${d.kind} ${d.title}" }}: ${d.text}"
+        );
+        if (d.kind == "act") {
+            start_fetch(st);
+        }
+        return;
+    }
+    if (d.kind == "act") {
+        note("Docker: ✓ ${d.title}");
+        start_fetch(st);
+    } else if (d.kind == "logs") {
+        if (d.text.trim() == "") {
+            note("Docker: ${d.title} has written nothing");
+        } else {
+            open_buffer(st, strip_ansi(d.text), "${d.title}.log", "log");
+        }
+    } else if (d.kind == "inspect") {
+        open_buffer(st, d.text, "${d.title}.json", "json");
+    }
+}
+
+fn open_buffer(st: State, text: string, title: string, language: string) -> unit {
+    ask(
+        st,
+        "ray/openDocument",
+        json.obj()
+            .field("text", text)
+            .field("title", title.replace("/", "-"))
+            .field("language", language)
+            .render(),
+        Waiting { purpose: "opened", kind: "", id: "", name: "" }
+    );
+}
+
+// --- the logs, followed ---
+
+fn start_follow(st: State, id: string, name: string) -> unit {
+    stop_follow(st);
+    var args: [string] = [];
+    var i = 1;
+    while (i < st.cmd.len()) {
+        args.push(st.cmd[i]);
+        i = i + 1;
+    }
+    for a in ["logs", "--follow", "--tail", "20", id] {
+        args.push(a);
+    }
+    let p = match (process.cmd(st.cmd[0], args).merge_output().stream()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            note("Docker: ${st.cmd[0]} could not be run: ${e}");
+            return;
+        },
+    };
+    st.follow = Option.Some(p);
+    st.follow_name = name;
+    st.partial = "";
+    note("Docker: following ${name}");
+    tell(
+        "ray/progress",
+        json.obj()
+            .field("token", "docker-logs")
+            .field("title", "logs of ${name}")
+            .field("cancellable", true)
+            .render()
+    );
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            match (recv(p.out)) {
+                Option.Some(chunk) => send(
+                    events,
+                    Event {
+                        input: Option.None,
+                        listing: Option.None,
+                        done: Option.None,
+                        chunk: Option.Some(chunk),
+                        ended: false
+                    }
+                ),
+                Option.None => {
+                    reading = false;
+                },
+            }
+        }
+        let _code = p.wait();
+        send(
+            events,
+            Event {
+                input: Option.None,
+                listing: Option.None,
+                done: Option.None,
+                chunk: Option.None,
+                ended: true
+            }
+        );
+    });
+}
+
+// What the container wrote: its whole lines to the Output panel, under its
+// name. How many lines that was.
+fn followed(st: State, chunk: bytes) -> int {
+    if (st.follow.is_none()) {
+        return 0;
+    }
+    let text = strip_ansi(from_utf8(chunk).unwrap_or("").replace("\r\n", "\n").replace("\r", "\n"));
+    let parts = (st.partial + text).split("\n");
+    var i = 0;
+    while (i < parts.len() - 1) {
+        note("${st.follow_name} │ ${parts[i]}");
+        i = i + 1;
+    }
+    st.partial = parts[parts.len() - 1];
+    parts.len() - 1
+}
+
+fn stop_follow(st: State) -> unit {
+    match (st.follow) {
+        Option.Some(p) => {
+            p.kill(true);
+            st.follow = Option.None;
+            tell("ray/progress", "{\"token\": \"docker-logs\", \"done\": true}");
+            note("Docker: no longer following ${st.follow_name}");
+        },
+        Option.None => { },
+    }
+}
+
+// The followed logs ended by themselves: the container stopped.
+fn follow_ended(st: State) -> unit {
+    if (st.follow.is_none()) {
+        return;
+    }
+    if (st.partial.trim() != "") {
+        note("${st.follow_name} │ ${st.partial}");
+    }
+    st.follow = Option.None;
+    tell("ray/progress", "{\"token\": \"docker-logs\", \"done\": true}");
+    note("Docker: the logs of ${st.follow_name} ended");
+    start_fetch(st);
+}
+
+// The text without ANSI escape sequences (ESC [ … letter).
+pub fn strip_ansi(text: string) -> string {
+    if (!text.contains("\u{1b}")) {
+        return text;
+    }
+    var out = "";
+    var skipping = false;
+    var first = false;
+    for ch in text.chars() {
+        let c = to_string(ch);
+        if (skipping) {
+            if (first) {
+                first = false;
+                skipping = c == "[";
+            } else if ((c >= "a" && c <= "z") || (c >= "A" && c <= "Z")) {
+                skipping = false;
+            }
+        } else if (c == "\u{1b}") {
+            skipping = true;
+            first = true;
+        } else {
+            out = out + c;
+        }
+    }
+    out
+}
+
+// --- the wire ---
+
+fn ask(st: State, method: string, params: string, w: Waiting) -> unit {
+    let id = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(id, w);
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": ${quoted(method)}, \"params\": ${params}}"
+    );
+}
+
+fn note(text: string) -> unit {
+    tell("ray/showMessage", json.obj().field("message", text).render());
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}

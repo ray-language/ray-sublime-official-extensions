@@ -1,0 +1,1774 @@
+// The PostgreSQL and MySQL service: an extension's own program, in raylang
+// with the db package, built with `ray build --native` (make
+// example-extension).
+//
+// It speaks the editor's service protocol (JSON-RPC over stdio with
+// Content-Length framing) and shows the reader's database servers:
+//
+//   the connections            added with Databases: Add Connection… (a URL
+//                              and a password), kept in the keychain
+//                              (ray/setSecret): the list under "connections",
+//                              each password under "password.<key>"
+//   the panel sql.schema       connections, schemas (databases in MySQL),
+//                              tables and views, columns (ray/treeChildren)
+//   the query sheet            a statement the reader writes on a connection,
+//   sql.query_sheet            its rows paged and sorted by the server
+//   the tools sql_schema       the schema, and the rows of a read-only
+//   and sql_query              statement, for the agent
+//
+// Read-only: a query sheet refuses what writes unless sql.read_only is off;
+// the agent's queries always do. Two locks: the statement must start with a
+// word that reads (SELECT, WITH, SHOW, EXPLAIN…), and it runs inside a
+// read-only transaction.
+//
+// The columns of a statement the reader wrote: in PostgreSQL a temporary
+// view over it gives their names and types (pg_attribute), and lets the
+// server page and sort; elsewhere the names come with the rows (query_rows,
+// db 0.12), without types.
+//
+// Every request opens its connection and closes it: nothing is kept between
+// them, so a server that restarted, or a password that changed, is simply
+// met the next time. A statement that takes long runs in a fiber of its own,
+// says how it goes (ray/progress) and can be cancelled (given up on: the
+// server finishes it unheard).
+
+import std/io;
+import std/json;
+import std/random;
+import std/time;
+import db/postgres;
+import db/mysql;
+
+struct State {
+    folder: string,
+    row_limit: int,
+    read_only: bool,
+    next_id: int,
+    waiting: Map<int, Waiting>,
+    running: Map<int, Job>,
+    events: Channel<Event>,
+    // The connections, once read from the keychain, and their passwords.
+    conns: [Cfg],
+    passwords: Map<string, string>,
+    // Whether the list and its passwords are in; requests that need them
+    // wait until then.
+    loaded: bool,
+    loading: int,
+    parked: [Parked],
+}
+
+// What the loop waits on, from any fiber: bytes from the editor (none: stdin
+// closed), a job's answer, or a message a fiber has for the editor. Only the
+// loop writes to stdout, so two fibers' messages never mix.
+struct Event {
+    input: Option<bytes>,
+    answer: Option<(int, string, bool)>,
+    out: Option<string>,
+}
+
+struct Job {
+    id: json.Json,
+    title: string,
+    started: int,
+    said: int,
+}
+
+// A request that came before the connections were read.
+struct Parked {
+    id: json.Json,
+    method: string,
+    params: json.Json,
+}
+
+// What a question to the reader, or a request to the editor, was for, and
+// what it carries: a connection being added, or the one a choice was for.
+struct Waiting {
+    purpose: string,
+    cfg: Cfg,
+    text: string,
+}
+
+// A connection: its name, the engine ("postgres" or "mysql"), where, who,
+// which database, and whether over TLS. `key` names its password secret.
+struct Cfg {
+    name: string,
+    engine: string,
+    host: string,
+    port: int,
+    user: string,
+    database: string,
+    tls: bool,
+    key: string,
+}
+
+// An open connection, of one engine or the other.
+struct Link {
+    engine: string,
+    pg: Option<postgres.Conn>,
+    my: Option<mysql.Conn>,
+}
+
+// A statement's answer: its columns (name, type), its rows (NULL as None),
+// how many there are in all (-1: not known), and whether more were left out.
+struct Rows {
+    columns: [(string, string)],
+    rows: [[Option<string>]],
+    total: int,
+    more: bool,
+}
+
+const SEP: string = "\u{1}";
+
+const CONN_NODE: string = "conn\u{1}";
+
+const SCHEMA_NODE: string = "schema\u{1}";
+
+const TABLE_NODE: string = "table\u{1}";
+
+const COLUMN_NODE: string = "column\u{1}";
+
+const CONNECT_WAIT_MS: int = 10000;
+
+const CELL_IN_TEXT: int = 200;
+
+const VIEW: string = "ray_sublime_statement";
+
+// The words a statement that only reads starts with.
+const READING: [string] = [
+    "select",
+    "with",
+    "show",
+    "explain",
+    "describe",
+    "desc",
+    "table",
+    "values"
+];
+
+const PG_SYSTEM: [string] = ["pg_catalog", "information_schema"];
+
+const MY_SYSTEM: [string] = ["mysql", "information_schema", "performance_schema", "sys"];
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        folder: "",
+        row_limit: 100,
+        read_only: true,
+        next_id: 1,
+        waiting: Map.new(),
+        running: Map.new(),
+        events: Channel.new(),
+        conns: [],
+        passwords: Map.new(),
+        loaded: false,
+        loading: 0,
+        parked: []
+    };
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(events, Event { input: chunk, answer: Option.None, out: Option.None });
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 250);
+        var draining = true;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    match (ev.out) {
+                        Option.Some(text) => say(text),
+                        Option.None => { },
+                    }
+                    match (ev.answer) {
+                        Option.Some(done) => answered_job(st, done),
+                        Option.None => if (ev.out.is_some()) { } else {
+                            match (ev.input) {
+                                Option.Some(chunk) => {
+                                    buf = buf + chunk;
+                                },
+                                Option.None => {
+                                    running = false;
+                                },
+                            }
+                        },
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        tell_progress(st);
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+// One message from the editor.
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (st.waiting.get(asked)) {
+            Option.Some(w) => {
+                st.waiting.remove(asked);
+                let failed = json.member(msg, "error").is_some();
+                answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull), failed);
+            },
+            Option.None => { },
+        }
+        return;
+    }
+    if (method == "initialize") {
+        st.folder = json.get_string(params, "folder").unwrap_or("");
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        reply(id, "{\"capabilities\": {}}");
+        // The connections are in the keychain: asked for at once, so they
+        // are in by the time the panel or a command wants them.
+        load(st);
+        return;
+    }
+    if (method == "ray/didChangeSettings") {
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        return;
+    }
+    if (method == "ray/activate" || method == "initialized") {
+        return;
+    }
+    if (method == "shutdown") {
+        reply(id, "null");
+        return;
+    }
+    if (method == "ray/cancelProgress") {
+        let token = json.get_string(params, "token").unwrap_or("");
+        for n in st.running.keys() {
+            if (token == "query-${n}") {
+                match (st.running.get(n)) {
+                    Option.Some(job) => fail(job.id, "cancelled"),
+                    Option.None => { },
+                }
+                st.running.remove(n);
+            }
+        }
+        return;
+    }
+    if (!st.loaded) {
+        st.parked.push(Parked { id: id, method: method, params: params });
+        return;
+    }
+    serve(st, id, method, params);
+}
+
+// A request that needs the connections, which are in.
+fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
+    if (method == "ray/runCommand") {
+        // Answered at once: what follows waits on the reader.
+        reply(id, "null");
+        let command = json.get_string(params, "command").unwrap_or("");
+        let context = json.member(params, "context").unwrap_or(json.Json.JNull);
+        let node = json.get_string(context, "node").unwrap_or("");
+        if (command == "sql.add_connection") {
+            ask(
+                st,
+                "ray/input",
+                json.obj()
+                    .field("title", "Add a database connection")
+                    .field("prompt", "postgres://user@host:5432/database or mysql://user@host:3306/database (?tls=true for TLS)")
+                    .field("value", "postgres://postgres@127.0.0.1:5432/postgres")
+                    .render(),
+                Waiting { purpose: "url", cfg: no_cfg(), text: "" }
+            );
+        } else if (command == "sql.remove_connection") {
+            pick_conn(st, "remove");
+        } else if (command == "sql.query") {
+            if (node.starts_with(CONN_NODE) || node.starts_with(SCHEMA_NODE)) {
+                let parts = node.split(SEP);
+                let schema = if (parts.len() > 2) { parts[2] } else { "" };
+                open_query(st, parts[1], schema, "");
+            } else {
+                pick_conn(st, "query");
+            }
+        } else if (command == "sql.open_table" && node.starts_with(TABLE_NODE)) {
+            // "table" SEP conn SEP schema SEP table
+            let parts = node.split(SEP);
+            match (cfg_named(st, parts[1])) {
+                Option.Some(c) => open_query(
+                    st,
+                    c.name,
+                    parts[2],
+                    "SELECT * FROM ${qualified(c.engine, parts[2], parts[3])};\n"
+                ),
+                Option.None => { },
+            }
+        } else if (command == "sql.column_info") {
+            column_info(st, node);
+        }
+    } else if (method == "ray/treeChildren") {
+        let node = json.get_string(params, "node").unwrap_or("");
+        if (node == "") {
+            reply(id, json.obj().field("nodes", conn_nodes(st)).render());
+            return;
+        }
+        // A node under a connection talks to the server: in a fiber.
+        let parts = node.split(SEP);
+        match (cfg_named(st, if (parts.len() > 1) { parts[1] } else { "" })) {
+            Option.Some(c) => {
+                let password = password_of(st, c);
+                start_job(st, id, "Reading ${c.name}", fn() -> (string, bool) {
+                    match (tree_children(c, password, node)) {
+                        Result.Ok(nodes) => (json.obj().field("nodes", nodes).render(), true),
+                        Result.Err(e) => (e, false),
+                    }
+                });
+            },
+            Option.None => fail(id, "there is no connection ${parts[1]}"),
+        }
+    } else if (method == "ray/tableRows") {
+        let query = json.get_string(params, "query").unwrap_or("").trim();
+        let context = json.get_string(params, "context").unwrap_or("");
+        let parts = context.split(SEP);
+        match (cfg_named(st, parts[0])) {
+            Option.Some(c) => {
+                let password = password_of(st, c);
+                let schema = if (parts.len() > 1) { parts[1] } else { "" };
+                let read_only = st.read_only;
+                start_job(st, id, "Querying ${c.name}", fn() -> (string, bool) {
+                    match (sheet_rows(c, password, schema, query, params, read_only)) {
+                        Result.Ok(rows) => (rows, true),
+                        Result.Err(e) => (e, false),
+                    }
+                });
+            },
+            Option.None => fail(id, "this sheet's connection (${parts[0]}) is gone: open a new query on another"),
+        }
+    } else if (method == "ray/callTool") {
+        let arguments = json.member(params, "arguments").unwrap_or(json.Json.JNull);
+        let tool = json.get_string(params, "tool").unwrap_or("");
+        let name = json.get_string(arguments, "connection").unwrap_or("");
+        let cfg = match (cfg_named(st, name)) {
+            Option.Some(c) => c,
+            Option.None => {
+                reply(id, tool_content(no_such_connection(st, name)));
+                return;
+            },
+        };
+        let password = password_of(st, cfg);
+        let limit = st.row_limit;
+        if (tool == "sql_query") {
+            let sql = json.get_string(arguments, "sql").unwrap_or("");
+            start_job(st, id, "Querying ${cfg.name} for the agent", fn() -> (string, bool) {
+                let said = match (agent_query(cfg, password, sql, limit)) {
+                    Result.Ok(r) => rows_text(r),
+                    Result.Err(e) => "The statement failed: ${e}",
+                };
+                (tool_content(said), true)
+            });
+        } else if (tool == "sql_schema") {
+            let only = json.get_string(arguments, "schema").unwrap_or("");
+            start_job(st, id, "Reading ${cfg.name} for the agent", fn() -> (string, bool) {
+                (tool_content(schema_text(cfg, password, only)), true)
+            });
+        } else {
+            reply(id, tool_content("No tool ${tool}"));
+        }
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+fn take_settings(st: State, settings: json.Json) -> unit {
+    let limit = json.get_int(settings, "sql.row_limit").unwrap_or(100);
+    st.row_limit = if (limit < 1) { 1 } else if (limit > 10000) { 10000 } else { limit };
+    st.read_only = json.get_bool(settings, "sql.read_only").unwrap_or(true);
+}
+
+// --- the connections ---
+
+fn no_cfg() -> Cfg {
+    Cfg { name: "", engine: "", host: "", port: 0, user: "", database: "", tls: false, key: "" }
+}
+
+// Asks the keychain for the list; each password follows (answered).
+fn load(st: State) -> unit {
+    ask(
+        st,
+        "ray/getSecret",
+        json.obj().field("name", "connections").render(),
+        Waiting { purpose: "list", cfg: no_cfg(), text: "" }
+    );
+}
+
+fn loaded(st: State) -> unit {
+    st.loaded = true;
+    let parked = st.parked;
+    st.parked = [];
+    for p in parked {
+        serve(st, p.id, p.method, p.params);
+    }
+}
+
+fn cfg_named(st: State, name: string) -> Option<Cfg> {
+    for c in st.conns {
+        if (c.name == name) {
+            return Option.Some(c);
+        }
+    }
+    Option.None
+}
+
+fn password_of(st: State, c: Cfg) -> string {
+    st.passwords.get(c.key).unwrap_or("")
+}
+
+fn no_such_connection(st: State, name: string) -> string {
+    if (st.conns.len() == 0) {
+        return "There is no connection ${quoted(name)}: the reader has added none (Databases: Add Connection…).";
+    }
+    var names: [string] = [];
+    for c in st.conns {
+        names.push(c.name);
+    }
+    "There is no connection ${quoted(name)}. The connections are: ${names.join(", ")}."
+}
+
+fn cfg_json(c: Cfg) -> json.Obj {
+    json.obj()
+        .field("name", c.name)
+        .field("engine", c.engine)
+        .field("host", c.host)
+        .field("port", c.port)
+        .field("user", c.user)
+        .field("database", c.database)
+        .field("tls", c.tls)
+        .field("key", c.key)
+}
+
+fn cfg_of(j: json.Json) -> Cfg {
+    Cfg {
+        name: json.get_string(j, "name").unwrap_or(""),
+        engine: json.get_string(j, "engine").unwrap_or(""),
+        host: json.get_string(j, "host").unwrap_or(""),
+        port: json.get_int(j, "port").unwrap_or(0),
+        user: json.get_string(j, "user").unwrap_or(""),
+        database: json.get_string(j, "database").unwrap_or(""),
+        tls: json.get_bool(j, "tls").unwrap_or(false),
+        key: json.get_string(j, "key").unwrap_or("")
+    }
+}
+
+fn save_list(st: State) -> unit {
+    var items = json.arr();
+    for c in st.conns {
+        items = items.item(cfg_json(c));
+    }
+    ask(
+        st,
+        "ray/setSecret",
+        json.obj().field("name", "connections").field("value", json.render_arr(items)).render(),
+        Waiting { purpose: "saved", cfg: no_cfg(), text: "" }
+    );
+}
+
+// A URL the reader typed: engine://user[:password]@host[:port]/database[?tls=true].
+// The password, when it is there, comes back as the Waiting's text.
+pub fn parse_url(url: string) -> Result<(Cfg, string), string> {
+    let given = url.trim();
+    let cut = given.index_of("://").unwrap_or(-1);
+    if (cut < 0) {
+        return Result.Err("a connection is a URL: postgres://user@host:5432/database");
+    }
+    let scheme = given.substring(0, cut).to_lower();
+    let engine = if (scheme == "postgres" || scheme == "postgresql") {
+        "postgres"
+    } else if (scheme == "mysql" || scheme == "mariadb") {
+        "mysql"
+    } else {
+        return Result.Err("${scheme} is not a database this knows: postgres:// or mysql://");
+    };
+    var rest = given.substring(cut + 3, given.len());
+    var tls = false;
+    let q = rest.index_of("?").unwrap_or(-1);
+    if (q >= 0) {
+        for pair in rest.substring(q + 1, rest.len()).split("&") {
+            let p = pair.to_lower();
+            if (p == "tls=true"
+                || p == "ssl=true"
+                || p == "sslmode=require"
+                || p == "sslmode=verify-full") {
+                tls = true;
+            }
+        }
+        rest = rest.substring(0, q);
+    }
+    var user = "";
+    var password = "";
+    let at = rest.last_index_of("@").unwrap_or(-1);
+    if (at >= 0) {
+        let who = rest.substring(0, at);
+        rest = rest.substring(at + 1, rest.len());
+        let colon = who.index_of(":").unwrap_or(-1);
+        if (colon >= 0) {
+            user = who.substring(0, colon);
+            password = who.substring(colon + 1, who.len());
+        } else {
+            user = who;
+        }
+    }
+    var database = "";
+    let slash = rest.index_of("/").unwrap_or(-1);
+    if (slash >= 0) {
+        database = rest.substring(slash + 1, rest.len());
+        rest = rest.substring(0, slash);
+    }
+    var host = rest;
+    var port = if (engine == "postgres") { 5432 } else { 3306 };
+    let colon = rest.last_index_of(":").unwrap_or(-1);
+    if (colon >= 0 && !rest.ends_with("]")) {
+        host = rest.substring(0, colon);
+        port = match (parse_int(rest.substring(colon + 1, rest.len()))) {
+            Option.Some(n) => n,
+            Option.None => {
+                return Result.Err("the port in ${given} is not a number");
+            },
+        };
+    }
+    if (host.starts_with("[") && host.ends_with("]")) {
+        host = host.substring(1, host.len() - 1);
+    }
+    if (host == "") {
+        return Result.Err("the URL names no host");
+    }
+    if (user == "") {
+        user = if (engine == "postgres") { "postgres" } else { "root" };
+    }
+    if (database == "" && engine == "postgres") {
+        database = user;
+    }
+    Result.Ok(
+        (
+            Cfg {
+                name: "",
+                engine: engine,
+                host: host,
+                port: port,
+                user: user,
+                database: database,
+                tls: tls,
+                key: ""
+            },
+            password
+        )
+    )
+}
+
+// A secret's name for a connection's password: its name, in the letters a
+// secret's name may have, and unique among the connections.
+fn key_for(st: State, name: string) -> string {
+    var base = "";
+    for ch in name.to_lower().chars() {
+        let c = to_string(ch);
+        let ok = (c >= "a" && c <= "z") || (c >= "0" && c <= "9");
+        base = base + if (ok) { c } else { "-" };
+    }
+    if (base.len() > 40) {
+        base = base.substring(0, 40);
+    }
+    var key = "password.${base}";
+    var n = 2;
+    var taken = true;
+    while (taken) {
+        taken = false;
+        for c in st.conns {
+            if (c.key == key) {
+                taken = true;
+            }
+        }
+        if (taken) {
+            key = "password.${base}-${n}";
+            n = n + 1;
+        }
+    }
+    key
+}
+
+fn describe(c: Cfg) -> string {
+    let kind = if (c.engine == "postgres") { "PostgreSQL" } else { "MySQL" };
+    let db = if (c.database == "") { "" } else { "/${c.database}" };
+    let tls = if (c.tls) { " · TLS" } else { "" };
+    "${kind} · ${c.user}@${c.host}:${c.port}${db}${tls}"
+}
+
+fn pick_conn(st: State, then: string) -> unit {
+    if (st.conns.len() == 0) {
+        note("Databases: there is no connection yet (Databases: Add Connection…)");
+        return;
+    }
+    if (then == "query" && st.conns.len() == 1) {
+        open_query(st, st.conns[0].name, "", "");
+        return;
+    }
+    var items = json.arr();
+    for c in st.conns {
+        items = items.item(json.obj().field("label", c.name).field("detail", describe(c)));
+    }
+    ask(
+        st,
+        "ray/quickPick",
+        json.obj()
+            .field("title", if (then == "remove") { "Remove which connection" } else { "Query which connection" })
+            .field("items", items)
+            .render(),
+        Waiting { purpose: "pick_${then}", cfg: no_cfg(), text: "" }
+    );
+}
+
+// A query sheet on a connection (and, in it, a schema): the reader writes,
+// the editor runs it here (ray/tableRows, `context` naming the connection).
+fn open_query(st: State, name: string, schema: string, text: string) -> unit {
+    let c = match (cfg_named(st, name)) {
+        Option.Some(v) => v,
+        Option.None => {
+            return;
+        },
+    };
+    let start = if (text != "") {
+        text
+    } else if (c.engine == "postgres") {
+        "SELECT table_schema, table_name, table_type\nFROM information_schema.tables\nWHERE table_schema NOT IN ('pg_catalog', 'information_schema')\nORDER BY 1, 2;\n"
+    } else {
+        "SHOW TABLES;\n"
+    };
+    let where_ = if (schema == "") { c.name } else { "${c.name} · ${schema}" };
+    ask(
+        st,
+        "ray/openSheet",
+        json.obj()
+            .field("sheet", "sql.query_sheet")
+            .field("title", "${where_}.sql")
+            .field("text", start)
+            .field("context", if (schema == "") { c.name } else { "${c.name}${SEP}${schema}" })
+            // A table clicked opens with its rows; a new query waits for Run.
+            .field("run", text != "")
+            .render(),
+        Waiting { purpose: "opened", cfg: c, text: "" }
+    );
+}
+
+// An answer from the editor: a reader's choice (null when dismissed), a
+// secret, or the word that something was done.
+fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
+    if (w.purpose == "list") {
+        if (!failed) {
+            let text = json.as_string(result).unwrap_or("");
+            match (json.parse(text)) {
+                Result.Ok(v) => {
+                    for item in json.as_array(v).unwrap_or([]) {
+                        let c = cfg_of(item);
+                        if (c.name != "" && c.key != "") {
+                            st.conns.push(c);
+                        }
+                    }
+                },
+                Result.Err(_e) => { },
+            }
+        }
+        if (st.conns.len() == 0) {
+            loaded(st);
+            return;
+        }
+        st.loading = st.conns.len();
+        for c in st.conns {
+            ask(
+                st,
+                "ray/getSecret",
+                json.obj().field("name", c.key).render(),
+                Waiting { purpose: "password", cfg: c, text: "" }
+            );
+        }
+        return;
+    }
+    if (w.purpose == "password") {
+        st.passwords.insert(w.cfg.key, json.as_string(result).unwrap_or(""));
+        st.loading = st.loading - 1;
+        if (st.loading == 0) {
+            loaded(st);
+        }
+        return;
+    }
+    if (w.purpose == "saved" || w.purpose == "opened" || w.purpose == "forgot") {
+        if (failed) {
+            note("Databases: the keychain would not keep it");
+        }
+        return;
+    }
+    if (json.is_null(result)) {
+        return;
+    }
+    if (w.purpose == "url") {
+        match (parse_url(json.as_string(result).unwrap_or(""))) {
+            Result.Ok(parsed) => {
+                let c = parsed.0;
+                if (parsed.1 != "") {
+                    ask_name(st, c, parsed.1);
+                } else {
+                    ask(
+                        st,
+                        "ray/input",
+                        json.obj()
+                            .field("title", "Password for ${c.user}@${c.host}")
+                            .field("prompt", "Empty for none")
+                            .field("password", true)
+                            .render(),
+                        Waiting { purpose: "password_typed", cfg: c, text: "" }
+                    );
+                }
+            },
+            Result.Err(e) => note("Databases: ${e}"),
+        }
+    } else if (w.purpose == "password_typed") {
+        ask_name(st, w.cfg, json.as_string(result).unwrap_or(""));
+    } else if (w.purpose == "name") {
+        let name = json.as_string(result).unwrap_or("").trim();
+        if (name == "" || name.contains(SEP)) {
+            note("Databases: a connection needs a name");
+            return;
+        }
+        if (cfg_named(st, name).is_some()) {
+            note("Databases: there is already a connection called ${name}");
+            return;
+        }
+        let draft = w.cfg;
+        let c = Cfg {
+            name: name,
+            engine: draft.engine,
+            host: draft.host,
+            port: draft.port,
+            user: draft.user,
+            database: draft.database,
+            tls: draft.tls,
+            key: key_for(st, name)
+        };
+        add_connection(st, c, w.text);
+    } else if (w.purpose == "pick_remove") {
+        let name = json.get_string(result, "label").unwrap_or("");
+        match (cfg_named(st, name)) {
+            Option.Some(c) => {
+                var kept: [Cfg] = [];
+                for other in st.conns {
+                    if (other.name != name) {
+                        kept.push(other);
+                    }
+                }
+                st.conns = kept;
+                st.passwords.remove(c.key);
+                save_list(st);
+                ask(
+                    st,
+                    "ray/setSecret",
+                    json.obj().field("name", c.key).field("value", "").render(),
+                    Waiting { purpose: "forgot", cfg: c, text: "" }
+                );
+                tell("ray/refreshPanel", json.obj().field("panel", "sql.schema").render());
+                note("Databases: ${name} removed");
+            },
+            Option.None => { },
+        }
+    } else if (w.purpose == "pick_query") {
+        open_query(st, json.get_string(result, "label").unwrap_or(""), "", "");
+    }
+}
+
+fn ask_name(st: State, c: Cfg, password: string) -> unit {
+    let db = if (c.database == "") { "" } else { "${c.database}@" };
+    ask(
+        st,
+        "ray/input",
+        json.obj()
+            .field("title", "Name of the connection")
+            .field("prompt", "How it is shown, and how the agent names it")
+            .field("value", "${db}${c.host}")
+            .render(),
+        Waiting { purpose: "name", cfg: c, text: password }
+    );
+}
+
+// Kept, then tried: a connection that does not answer now is kept all the
+// same (the server may be down), and the reader is told.
+fn add_connection(st: State, c: Cfg, password: string) -> unit {
+    st.conns.push(c);
+    st.passwords.insert(c.key, password);
+    save_list(st);
+    ask(
+        st,
+        "ray/setSecret",
+        json.obj().field("name", c.key).field("value", password).render(),
+        Waiting { purpose: "saved", cfg: c, text: "" }
+    );
+    tell("ray/refreshPanel", json.obj().field("panel", "sql.schema").render());
+    let n = st.next_id;
+    st.next_id = st.next_id + 1;
+    let events = st.events;
+    let _try = spawn(fn() -> unit {
+        let said = match (connect(c, password)) {
+            Result.Ok(l) => {
+                let version = server_version(l);
+                hang_up(l);
+                "Databases: ${c.name} added (${version})"
+            },
+            Result.Err(e) => "Databases: ${c.name} added, but it does not connect now: ${e}",
+        };
+        send(
+            events,
+            Event { input: Option.None, answer: Option.None, out: Option.Some(note_text(said)) }
+        );
+        let _n = n;
+    });
+}
+
+// --- opening a connection ---
+
+fn connect(c: Cfg, password: string) -> Result<Link, string> {
+    if (c.engine == "mysql") {
+        let conn = if (c.tls) {
+            mysql.connect_tls_timeout(
+                c.host,
+                c.port,
+                c.user,
+                password,
+                c.database,
+                CONNECT_WAIT_MS
+            )?
+        } else {
+            mysql.connect_timeout(c.host, c.port, c.user, password, c.database, CONNECT_WAIT_MS)?
+        };
+        return Result.Ok(Link { engine: "mysql", pg: Option.None, my: Option.Some(conn) });
+    }
+    let nonce = nonce_text();
+    let got = if (c.tls) {
+        postgres.connect_tls_timeout(
+            c.host,
+            c.port,
+            c.user,
+            password,
+            c.database,
+            nonce,
+            CONNECT_WAIT_MS
+        )
+    } else {
+        postgres.connect_timeout(
+            c.host,
+            c.port,
+            c.user,
+            password,
+            c.database,
+            nonce,
+            CONNECT_WAIT_MS
+        )
+    };
+    let conn = match (got) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            // A server that does not answer: said with where and how long.
+            return Result.Err(
+                if (e.contains("timeout")) {
+                    "${c.host}:${c.port} did not answer in ${CONNECT_WAIT_MS / 1000} s"
+                } else {
+                    e
+                }
+            );
+        },
+    };
+    Result.Ok(Link { engine: "postgres", pg: Option.Some(conn), my: Option.None })
+}
+
+fn nonce_text() -> string {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    var out = "";
+    var i = 0;
+    while (i < 24) {
+        let k = random.below(letters.len());
+        out = out + letters.substring(k, k + 1);
+        i = i + 1;
+    }
+    out
+}
+
+fn hang_up(l: Link) -> unit {
+    match (l.pg) {
+        Option.Some(c) => postgres.disconnect(c),
+        Option.None => { },
+    }
+    match (l.my) {
+        Option.Some(c) => mysql.disconnect(c),
+        Option.None => { },
+    }
+}
+
+// Rows of a statement whose columns are known (the catalog's own queries),
+// with parameters: `$1` in PostgreSQL, `?` in MySQL (see ph).
+fn query(l: Link, sql: string, params: [string]) -> Result<[[Option<string>]], string> {
+    match (l.pg) {
+        Option.Some(c) => {
+            return postgres.query_opt(c, sql, params);
+        },
+        Option.None => { },
+    }
+    match (l.my) {
+        Option.Some(c) => mysql.query_opt(c, sql, params),
+        Option.None => Result.Err("not connected"),
+    }
+}
+
+fn exec(l: Link, sql: string) -> Result<int, string> {
+    match (l.pg) {
+        Option.Some(c) => {
+            return postgres.exec(c, sql, []);
+        },
+        Option.None => { },
+    }
+    match (l.my) {
+        Option.Some(c) => mysql.exec(c, sql, []),
+        Option.None => Result.Err("not connected"),
+    }
+}
+
+fn server_version(l: Link) -> string {
+    let sql = if (l.engine == "postgres") { "SHOW server_version" } else { "SELECT version()" };
+    match (query(l, sql, [])) {
+        Result.Ok(rows) => {
+            if (rows.len() > 0 && rows[0].len() > 0) {
+                let v = rows[0][0].unwrap_or("");
+                if (l.engine == "postgres") { "PostgreSQL ${v}" } else { "MySQL ${v}" }
+            } else {
+                "connected"
+            }
+        },
+        Result.Err(_e) => "connected",
+    }
+}
+
+// The n-th parameter's placeholder.
+fn ph(engine: string, n: int) -> string {
+    if (engine == "postgres") { "$${n}" } else { "?" }
+}
+
+fn ident(engine: string, name: string) -> string {
+    if (engine == "mysql") {
+        "`${name.replace("`", "``")}`"
+    } else {
+        "\"${name.replace("\"", "\"\"")}\""
+    }
+}
+
+fn qualified(engine: string, schema: string, table: string) -> string {
+    if (schema == "") {
+        ident(engine, table)
+    } else {
+        "${ident(engine, schema)}.${ident(engine, table)}"
+    }
+}
+
+// Where a statement runs: the schema (PostgreSQL's search_path) or the
+// database (MySQL's USE) the sheet was opened on.
+fn enter_schema(l: Link, schema: string) -> Result<int, string> {
+    if (schema == "") {
+        return Result.Ok(0);
+    }
+    if (l.engine == "postgres") {
+        exec(l, "SET search_path TO ${ident("postgres", schema)}")
+    } else {
+        exec(l, "USE ${ident("mysql", schema)}")
+    }
+}
+
+// --- reading the reader's statements ---
+
+// The statement without the semicolons and blank space at its end.
+fn trimmed(sql: string) -> string {
+    var s = sql.trim();
+    while (s.ends_with(";")) {
+        s = s.substring(0, s.len() - 1).trim();
+    }
+    s
+}
+
+// Its first word, lower case, past comments.
+pub fn first_word(sql: string) -> string {
+    var s = sql.trim();
+    var skipping = true;
+    while (skipping) {
+        skipping = false;
+        if (s.starts_with("--")) {
+            let nl = s.index_of("\n").unwrap_or(s.len());
+            s = s.substring(nl, s.len()).trim();
+            skipping = true;
+        } else if (s.starts_with("/*")) {
+            let end = s.index_of("*/").unwrap_or(s.len() - 2);
+            s = s.substring(end + 2, s.len()).trim();
+            skipping = true;
+        }
+    }
+    while (s.starts_with("(")) {
+        s = s.substring(1, s.len()).trim();
+    }
+    var word = "";
+    for ch in s.chars() {
+        let c = to_string(ch);
+        let letter = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z");
+        if (!letter) {
+            break;
+        }
+        word = word + c;
+    }
+    word.to_lower()
+}
+
+pub fn reads(sql: string) -> bool {
+    READING.contains(first_word(sql))
+}
+
+// Whether the statement is a query whose rows can be taken from a derived
+// table (paged and sorted by the server).
+fn wrappable(sql: string) -> bool {
+    let w = first_word(sql);
+    w == "select" || w == "with" || w == "values" || w == "table"
+}
+
+fn begin_read_only(l: Link) -> Result<int, string> {
+    if (l.engine == "postgres") {
+        exec(l, "BEGIN READ ONLY")
+    } else {
+        exec(l, "START TRANSACTION READ ONLY")
+    }
+}
+
+// A page of a query sheet's statement (ray/tableRows): its columns, `limit`
+// rows from `offset`, sorted by one of its columns when asked, and how many
+// there are. A statement that writes, where writing is allowed, answers with
+// how many rows it changed.
+fn sheet_rows(
+    c: Cfg,
+    password: string,
+    schema: string,
+    sql: string,
+    params: json.Json,
+    read_only: bool
+) -> Result<string, string> {
+    let statement = trimmed(sql);
+    if (statement == "") {
+        return Result.Err("there is no statement");
+    }
+    if (read_only && !reads(statement)) {
+        return Result.Err(
+            "this sheet only reads (sql.read_only): a statement starting with ${first_word(statement).to_upper()} may write"
+        );
+    }
+    let limit = json.get_int(params, "limit").unwrap_or(200);
+    let offset = json.get_int(params, "offset").unwrap_or(0);
+    let sort = json.member(params, "sort").unwrap_or(json.Json.JNull);
+    let column = json.get_string(sort, "column").unwrap_or("");
+    let descending = json.get_bool(sort, "descending").unwrap_or(false);
+    let l = connect(c, password)?;
+    let got = page_of(l, schema, statement, limit, offset, column, descending, read_only);
+    hang_up(l);
+    let r = got?;
+    var columns = json.arr();
+    for col in r.columns {
+        columns = columns.item(
+            if (col.1 == "") {
+                json.obj().field("name", col.0)
+            } else {
+                json.obj().field("name", col.0).field("type", col.1)
+            }
+        );
+    }
+    var rows = json.arr();
+    for row in r.rows {
+        var cells = json.arr();
+        for cell in row {
+            cells = match (cell) {
+                Option.Some(v) => cells.item(v),
+                Option.None => cells.item(json.Json.JNull),
+            };
+        }
+        rows = rows.item(cells);
+    }
+    var out = json.obj().field("columns", columns).field("rows", rows);
+    if (r.total >= 0) {
+        out = out.field("total", r.total);
+    }
+    Result.Ok(out.render())
+}
+
+fn page_of(
+    l: Link,
+    schema: string,
+    statement: string,
+    limit: int,
+    offset: int,
+    column: string,
+    descending: bool,
+    read_only: bool
+) -> Result<Rows, string> {
+    let _in = enter_schema(l, schema)?;
+    if (!reads(statement)) {
+        // Writing is allowed here (sheet_rows checked): it runs as it is.
+        let n = exec(l, statement)?;
+        return Result.Ok(
+            Rows {
+                columns: [("rows changed", "")],
+                rows: [[Option.Some("${n}")]],
+                total: 1,
+                more: false
+            }
+        );
+    }
+    if (l.engine == "postgres") {
+        pg_page(l, statement, limit, offset, column, descending, read_only)
+    } else {
+        my_page(l, statement, limit, offset, column, descending, read_only)
+    }
+}
+
+// PostgreSQL: a temporary view over the statement gives its columns (and
+// their types), and the server pages and sorts it. A statement a view cannot
+// hold (SHOW, EXPLAIN, one whose columns share a name) runs as it is, with
+// its columns' names, its rows sliced here.
+fn pg_page(
+    l: Link,
+    statement: string,
+    limit: int,
+    offset: int,
+    column: string,
+    descending: bool,
+    read_only: bool
+) -> Result<Rows, string> {
+    let viewed = wrappable(statement)
+        && exec(l, "CREATE OR REPLACE TEMP VIEW ${VIEW} AS ${statement}").is_ok();
+    if (read_only) {
+        let _ro = begin_read_only(l)?;
+    }
+    if (!viewed) {
+        let all = named_rows(l, statement)?;
+        let _end = exec(l, "COMMIT");
+        return Result.Ok(sliced(all.columns, all.rows, limit, offset));
+    }
+    var columns: [(string, string)] = [];
+    let described = query(
+        l,
+        "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = '${VIEW}'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+        []
+    )?;
+    for row in described {
+        columns.push((row[0].unwrap_or(""), row[1].unwrap_or("")));
+    }
+    let total = match (query(l, "SELECT count(*) FROM ${VIEW}", [])) {
+        Result.Ok(n) => parse_int(n[0][0].unwrap_or("0")).unwrap_or(0),
+        Result.Err(_e) => -1,
+    };
+    let order = order_by("postgres", columns, column, descending);
+    let rows = query(l, "SELECT * FROM ${VIEW}${order} LIMIT ${limit} OFFSET ${offset}", [])?;
+    let _end = exec(l, "COMMIT");
+    Result.Ok(Rows { columns: columns, rows: rows, total: total, more: false })
+}
+
+// MySQL: a query is paged and sorted as a derived table, and anything else
+// (SHOW, EXPLAIN, one whose columns share a name) runs as it is, its rows
+// sliced here. Either way the columns' names come with the rows.
+fn my_page(
+    l: Link,
+    statement: string,
+    limit: int,
+    offset: int,
+    column: string,
+    descending: bool,
+    read_only: bool
+) -> Result<Rows, string> {
+    if (read_only) {
+        let _ro = begin_read_only(l)?;
+    }
+    if (wrappable(statement)) {
+        let derived = "(${statement}) AS ray_sublime_t";
+        match (named_rows(l, "SELECT * FROM ${derived} LIMIT 0")) {
+            Result.Ok(head) => {
+                let order = order_by("mysql", head.columns, column, descending);
+                let page = named_rows(
+                    l,
+                    "SELECT * FROM ${derived}${order} LIMIT ${limit} OFFSET ${offset}"
+                )?;
+                let total = match (named_rows(l, "SELECT count(*) FROM ${derived}")) {
+                    Result.Ok(n) => if (n.rows.len() > 0) {
+                        parse_int(n.rows[0][0].unwrap_or("0")).unwrap_or(0)
+                    } else {
+                        -1
+                    },
+                    Result.Err(_e) => -1,
+                };
+                let _end = exec(l, "COMMIT");
+                return Result.Ok(
+                    Rows { columns: head.columns, rows: page.rows, total: total, more: false }
+                );
+            },
+            Result.Err(_e) => { },
+        }
+    }
+    let all = named_rows(l, statement)?;
+    let _end = exec(l, "COMMIT");
+    Result.Ok(sliced(all.columns, all.rows, limit, offset))
+}
+
+fn order_by(
+    engine: string,
+    columns: [(string, string)],
+    column: string,
+    descending: bool
+) -> string {
+    // Sorted only by a column the statement gives: the name goes into SQL.
+    for col in columns {
+        if (col.0 == column && column != "") {
+            return " ORDER BY ${ident(engine, column)} ${if (descending) { "DESC" } else { "ASC" }}";
+        }
+    }
+    ""
+}
+
+// A statement's rows with the names of its columns (db 0.12's query_rows):
+// for the ones that cannot be asked as a view or a derived table.
+fn named_rows(l: Link, sql: string) -> Result<Rows, string> {
+    var columns: [(string, string)] = [];
+    match (l.pg) {
+        Option.Some(c) => {
+            let got = postgres.query_rows(c, sql, [])?;
+            for name in got.columns {
+                columns.push((name, ""));
+            }
+            return Result.Ok(
+                Rows { columns: columns, rows: got.rows, total: got.rows.len(), more: false }
+            );
+        },
+        Option.None => { },
+    }
+    match (l.my) {
+        Option.Some(c) => {
+            let got = mysql.query_rows(c, sql, [])?;
+            for name in got.columns {
+                columns.push((name, ""));
+            }
+            Result.Ok(Rows { columns: columns, rows: got.rows, total: got.rows.len(), more: false })
+        },
+        Option.None => Result.Err("not connected"),
+    }
+}
+
+fn sliced(columns: [(string, string)], all: [[Option<string>]], limit: int, offset: int) -> Rows {
+    let from = if (offset > all.len()) { all.len() } else { offset };
+    let to = if (from + limit > all.len()) { all.len() } else { from + limit };
+    Rows { columns: columns, rows: all.slice(from, to), total: all.len(), more: false }
+}
+
+// The agent's statement: read-only always, its first `limit` rows.
+fn agent_query(c: Cfg, password: string, sql: string, limit: int) -> Result<Rows, string> {
+    let statement = trimmed(sql);
+    if (statement == "") {
+        return Result.Err("there is no statement");
+    }
+    if (!reads(statement)) {
+        return Result.Err(
+            "only statements that read are run (SELECT, WITH, SHOW, EXPLAIN, DESCRIBE, TABLE, VALUES)"
+        );
+    }
+    let l = connect(c, password)?;
+    let got = page_of(l, "", statement, limit + 1, 0, "", false, true);
+    hang_up(l);
+    let r = got?;
+    let more = r.rows.len() > limit;
+    Result.Ok(
+        Rows {
+            columns: r.columns,
+            rows: if (more) { r.rows.slice(0, limit) } else { r.rows },
+            total: r.total,
+            more: more
+        }
+    )
+}
+
+// --- the panel ---
+
+fn conn_nodes(st: State) -> json.Arr {
+    var nodes = json.arr();
+    for c in st.conns {
+        nodes = nodes.item(json.obj()
+            .field("id", "${CONN_NODE}${c.name}")
+            .field("label", c.name)
+            .field("detail", describe(c))
+            .field("expandable", true));
+    }
+    nodes
+}
+
+// A connection's schemas (databases in MySQL), a schema's tables and views, a
+// table's columns. A node's id says what it is and where:
+// "schema" SEP conn SEP schema, "table" SEP conn SEP schema SEP table,
+// "column" SEP conn SEP schema SEP table SEP column.
+fn tree_children(c: Cfg, password: string, node: string) -> Result<json.Arr, string> {
+    let parts = node.split(SEP);
+    let l = connect(c, password)?;
+    let got = children_of(l, c, parts);
+    hang_up(l);
+    got
+}
+
+fn children_of(l: Link, c: Cfg, parts: [string]) -> Result<json.Arr, string> {
+    var nodes = json.arr();
+    let kind = parts[0];
+    if (kind == "conn") {
+        for s in schemas(l)? {
+            nodes = nodes.item(json.obj()
+                .field("id", "${SCHEMA_NODE}${c.name}${SEP}${s}")
+                .field("label", s)
+                .field("detail", if (s == c.database && l.engine == "mysql") { "default" } else { "" })
+                .field("expandable", true));
+        }
+    } else if (kind == "schema") {
+        let schema = parts[2];
+        let rows = query(
+            l,
+            "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = ${ph(l.engine, 1)} ORDER BY table_name",
+            [schema]
+        )?;
+        for row in rows {
+            let name = row[0].unwrap_or("");
+            let type_ = row[1].unwrap_or("");
+            nodes = nodes.item(json.obj()
+                .field("id", "${TABLE_NODE}${c.name}${SEP}${schema}${SEP}${name}")
+                .field("label", name)
+                .field("detail", if (type_.contains("VIEW")) { "view" } else { "table" })
+                .field("expandable", true)
+                .field("command", "sql.open_table"));
+        }
+    } else if (kind == "table") {
+        let schema = parts[2];
+        let table = parts[3];
+        let keys = primary_key(l, schema, table);
+        for col in columns_of(l, schema, table)? {
+            let key = if (keys.contains(col.0)) { " · primary key" } else { "" };
+            nodes = nodes.item(json.obj()
+                .field("id", "${COLUMN_NODE}${c.name}${SEP}${schema}${SEP}${table}${SEP}${col.0}")
+                .field("label", col.0)
+                .field("detail", "${col.1}${key}")
+                .field("command", "sql.column_info"));
+        }
+    }
+    Result.Ok(nodes)
+}
+
+fn schemas(l: Link) -> Result<[string], string> {
+    let rows = query(
+        l,
+        "SELECT schema_name FROM information_schema.schemata ORDER BY schema_name",
+        []
+    )?;
+    let system = if (l.engine == "postgres") { PG_SYSTEM } else { MY_SYSTEM };
+    var out: [string] = [];
+    for row in rows {
+        let s = row[0].unwrap_or("");
+        if (system.contains(s) || s.starts_with("pg_toast") || s.starts_with("pg_temp")) {
+            continue;
+        }
+        out.push(s);
+    }
+    Result.Ok(out)
+}
+
+// Each column of a table: name, type, nullable, default.
+fn columns_of(
+    l: Link,
+    schema: string,
+    table: string
+) -> Result<[(string, string, string, Option<string>)], string> {
+    let type_ = if (l.engine == "postgres") { "data_type" } else { "column_type" };
+    let rows = query(
+        l,
+        "SELECT column_name, ${type_}, is_nullable, column_default FROM information_schema.columns WHERE table_schema = ${ph(l.engine, 1)} AND table_name = ${ph(l.engine, 2)} ORDER BY ordinal_position",
+        [schema, table]
+    )?;
+    var out: [(string, string, string, Option<string>)] = [];
+    for row in rows {
+        out.push((row[0].unwrap_or(""), row[1].unwrap_or(""), row[2].unwrap_or(""), row[3]));
+    }
+    Result.Ok(out)
+}
+
+fn primary_key(l: Link, schema: string, table: string) -> [string] {
+    let got = query(
+        l,
+        "SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = ${ph(l.engine, 1)} AND tc.table_name = ${ph(l.engine, 2)}",
+        [schema, table]
+    );
+    var out: [string] = [];
+    match (got) {
+        Result.Ok(rows) => {
+            for row in rows {
+                out.push(row[0].unwrap_or(""));
+            }
+        },
+        Result.Err(_e) => { },
+    }
+    out
+}
+
+// A column of the panel, clicked: what the server says about it, in a detail.
+fn column_info(st: State, node: string) -> unit {
+    if (!node.starts_with(COLUMN_NODE)) {
+        note("Databases: pick a column in the Databases panel to see it");
+        return;
+    }
+    let parts = node.split(SEP);
+    if (parts.len() < 5) {
+        return;
+    }
+    let c = match (cfg_named(st, parts[1])) {
+        Option.Some(v) => v,
+        Option.None => {
+            return;
+        },
+    };
+    let password = password_of(st, c);
+    let schema = parts[2];
+    let table = parts[3];
+    let column = parts[4];
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        let l = match (connect(c, password)) {
+            Result.Ok(v) => v,
+            Result.Err(e) => {
+                send(events, out_event(note_text("Databases: ${e}")));
+                return;
+            },
+        };
+        let keys = primary_key(l, schema, table);
+        let got = columns_of(l, schema, table);
+        hang_up(l);
+        match (got) {
+            Result.Ok(cols) => {
+                var position = 0;
+                for col in cols {
+                    position = position + 1;
+                    if (col.0 != column) {
+                        continue;
+                    }
+                    var fields = json.arr();
+                    fields = fields.item(json.obj()
+                        .field("name", "table")
+                        .field("value", "${schema}.${table}"));
+                    fields = fields.item(json.obj().field("name", "type").field("value", col.1));
+                    fields = fields.item(json.obj()
+                        .field("name", "not null")
+                        .field("value", if (col.2 == "NO") { "yes" } else { "no" }));
+                    fields = fields.item(json.obj()
+                        .field("name", "default")
+                        .field("value", match (col.3) {
+                        Option.Some(v) => json.Json.JStr(v),
+                        Option.None => json.Json.JNull,
+                    }));
+                    fields = fields.item(json.obj()
+                        .field("name", "primary key")
+                        .field("value", if (keys.contains(column)) { "yes" } else { "no" }));
+                    fields = fields.item(json.obj()
+                        .field("name", "position")
+                        .field("value", position));
+                    send(
+                        events,
+                        out_event(
+                            notification(
+                                "ray/showDetail",
+                                json.obj()
+                                    .field("title", "${table}.${column}")
+                                    .field("fields", fields)
+                                    .render()
+                            )
+                        )
+                    );
+                }
+            },
+            Result.Err(e) => send(events, out_event(note_text("Databases: ${e}"))),
+        }
+    });
+}
+
+// --- what is said to the agent ---
+
+fn schema_text(c: Cfg, password: string, only: string) -> string {
+    let l = match (connect(c, password)) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            return "${c.name} does not connect: ${e}";
+        },
+    };
+    var lines: [string] = ["${c.name} (${describe(c)}):"];
+    match (schemas(l)) {
+        Result.Ok(found) => {
+            for s in found {
+                if (only != "" && s != only) {
+                    continue;
+                }
+                let tables = query(
+                    l,
+                    "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = ${ph(l.engine, 1)} ORDER BY table_name",
+                    [s]
+                );
+                match (tables) {
+                    Result.Ok(rows) => {
+                        lines.push("schema ${s}: ${rows.len()} tables and views");
+                        for row in rows {
+                            let name = row[0].unwrap_or("");
+                            let kind = if (row[1].unwrap_or("").contains("VIEW")) {
+                                "view"
+                            } else {
+                                "table"
+                            };
+                            let keys = primary_key(l, s, name);
+                            var cols: [string] = [];
+                            match (columns_of(l, s, name)) {
+                                Result.Ok(found_cols) => {
+                                    for col in found_cols {
+                                        let key = if (keys.contains(col.0)) {
+                                            " primary key"
+                                        } else {
+                                            ""
+                                        };
+                                        cols.push("${col.0} ${col.1}${key}");
+                                    }
+                                },
+                                Result.Err(e) => cols.push("(${e})"),
+                            }
+                            lines.push("- ${kind} ${name}: ${cols.join(", ")}");
+                        }
+                    },
+                    Result.Err(e) => lines.push("schema ${s}: (${e})"),
+                }
+            }
+        },
+        Result.Err(e) => lines.push("(${e})"),
+    }
+    hang_up(l);
+    lines.join("\n")
+}
+
+// The rows as a Markdown table, for the agent.
+fn rows_text(r: Rows) -> string {
+    if (r.rows.len() == 0) {
+        return "No rows.";
+    }
+    var names: [string] = [];
+    var rule: [string] = [];
+    for col in r.columns {
+        names.push(col.0);
+        rule.push("---");
+    }
+    var lines: [string] = [];
+    lines.push("| ${escape_cells(names).join(" | ")} |");
+    lines.push("| ${rule.join(" | ")} |");
+    for row in r.rows {
+        lines.push("| ${escape_cells(cells_of(row, CELL_IN_TEXT)).join(" | ")} |");
+    }
+    if (r.more) {
+        lines.push("(only the first ${r.rows.len()} rows)");
+    }
+    lines.join("\n")
+}
+
+fn cells_of(row: [Option<string>], max: int) -> [string] {
+    var out: [string] = [];
+    for cell in row {
+        let text = match (cell) {
+            Option.Some(v) => v.replace("\n", " "),
+            Option.None => "NULL",
+        };
+        out.push(if (text.len() > max) { "${text.substring(0, max)}…" } else { text });
+    }
+    out
+}
+
+fn escape_cells(cells: [string]) -> [string] {
+    var out: [string] = [];
+    for c in cells {
+        out.push(c.replace("|", "\\|"));
+    }
+    out
+}
+
+// --- statements under way ---
+
+fn start_job(st: State, id: json.Json, title: string, work: fn() -> (string, bool)) -> unit {
+    let n = json.as_int(id).unwrap_or(-1);
+    st.running.insert(n, Job { id: id, title: title, started: time.now(), said: 0 });
+    let events = st.events;
+    let _t = spawn(fn() -> unit {
+        let answer = work();
+        send(
+            events,
+            Event {
+                input: Option.None,
+                answer: Option.Some((n, answer.0, answer.1)),
+                out: Option.None
+            }
+        );
+    });
+}
+
+fn answered_job(st: State, done: (int, string, bool)) -> unit {
+    match (st.running.get(done.0)) {
+        Option.Some(job) => {
+            st.running.remove(done.0);
+            if (job.said > 0) {
+                tell("ray/progress", "{\"token\": ${quoted("query-${done.0}")}, \"done\": true}");
+            }
+            if (done.2) {
+                reply(job.id, done.1);
+            } else {
+                fail(job.id, done.1);
+            }
+        },
+        Option.None => { },
+    }
+}
+
+fn tell_progress(st: State) -> unit {
+    let now = time.now();
+    for n in st.running.keys() {
+        match (st.running.get(n)) {
+            Option.Some(job) => {
+                let seconds = (now - job.started) / 1000;
+                if (seconds > job.said) {
+                    tell(
+                        "ray/progress",
+                        json.obj()
+                            .field("token", "query-${n}")
+                            .field("request", n)
+                            .field("title", job.title)
+                            .field("message", "${seconds} s")
+                            .field("cancellable", true)
+                            .render()
+                    );
+                    st.running.insert(
+                        n,
+                        Job { id: job.id, title: job.title, started: job.started, said: seconds }
+                    );
+                }
+            },
+            Option.None => { },
+        }
+    }
+}
+
+// --- the wire ---
+
+fn ask(st: State, method: string, params: string, w: Waiting) -> unit {
+    let id = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(id, w);
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": ${quoted(method)}, \"params\": ${params}}"
+    );
+}
+
+fn fail(id: json.Json, message: string) -> unit {
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": 1, \"message\": ${quoted(message)}}}"
+    );
+}
+
+fn note(text: string) -> unit {
+    say(note_text(text));
+}
+
+// The messages, as text: what a fiber hands the loop to write.
+fn note_text(text: string) -> string {
+    notification("ray/showMessage", json.obj().field("message", text).render())
+}
+
+fn out_event(text: string) -> Event {
+    Event { input: Option.None, answer: Option.None, out: Option.Some(text) }
+}
+
+fn notification(method: string, params: string) -> string {
+    "{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}"
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn tool_content(said: string) -> string {
+    json.obj()
+        .field("content", json.arr().item(json.obj().field("type", "text").field("text", said)))
+        .render()
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}

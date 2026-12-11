@@ -1,0 +1,82 @@
+{
+    "id": "rayala.sql",
+    "name": "PostgreSQL & MySQL",
+    "version": "0.1.0",
+    "icon": "icon.png",
+    "description": "Browse and query PostgreSQL and MySQL databases: a schema panel, query sheets paged and sorted by the server, read-only by default, and the schema and read-only queries for the agent. Passwords are kept in the system keychain.",
+    "engines": { "ray-sublime": "^0.1.26" },
+    "activation": [
+        "onCommand:sql.add_connection",
+        "onCommand:sql.remove_connection",
+        "onCommand:sql.query",
+        "onTool:sql_schema",
+        "onTool:sql_query",
+        "onPanel:sql.schema"
+    ],
+    "events": ["settings"],
+    "permissions": ["process", "network"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/sql"],
+            "macos-x86_64": ["bin/macos-x86_64/sql"],
+            "linux-x86_64": ["bin/linux-x86_64/sql"],
+            "linux-aarch64": ["bin/linux-aarch64/sql"],
+            "windows-x86_64": ["bin/windows-x86_64/sql.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/sql.exe"]
+        },
+        "dev": ["ray", "run", "server/sql.ray"]
+    },
+    "contributes": {
+        "sheets": [
+            { "id": "sql.query_sheet", "title": "SQL", "kind": "query", "language": "sql" }
+        ],
+        "panels": [{ "id": "sql.schema", "title": "Databases", "kind": "tree" }],
+        "commands": [
+            { "id": "sql.add_connection", "title": "Databases: Add Connection…", "run": "service" },
+            { "id": "sql.remove_connection", "title": "Databases: Remove Connection…", "run": "service" },
+            { "id": "sql.query", "title": "Databases: New Query…", "run": "service" },
+            { "id": "sql.open_table", "title": "Databases: Query Table", "run": "service" },
+            { "id": "sql.column_info", "title": "Databases: Column Info", "run": "service" }
+        ],
+        "settings": {
+            "sql.read_only": {
+                "type": "boolean",
+                "default": true,
+                "description": "Whether a query sheet refuses statements that write. The agent's queries are read-only either way."
+            },
+            "sql.row_limit": {
+                "type": "integer",
+                "default": 100,
+                "description": "How many rows a query for the agent gives at most."
+            }
+        },
+        "tools": [
+            {
+                "name": "sql_schema",
+                "description": "The schemas, tables and columns of one of the reader's PostgreSQL or MySQL connections.",
+                "read_only": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "connection": { "type": "string", "description": "The connection's name, as the reader added it" },
+                        "schema": { "type": "string", "description": "Optional: only this schema (PostgreSQL) or database (MySQL)" }
+                    },
+                    "required": ["connection"]
+                }
+            },
+            {
+                "name": "sql_query",
+                "description": "Runs one read-only SQL statement on one of the reader's PostgreSQL or MySQL connections and answers with the rows as a table. Nothing it runs can write.",
+                "read_only": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "connection": { "type": "string", "description": "The connection's name, as the reader added it" },
+                        "sql": { "type": "string", "description": "One statement (SELECT, WITH, SHOW, EXPLAIN…)" }
+                    },
+                    "required": ["connection", "sql"]
+                }
+            }
+        ]
+    }
+}

@@ -1,0 +1,1195 @@
+// SQLite's service: an extension's own program (PLAN.md 9.4, F2 and F3a), in
+// raylang with the db package, built with `ray build --native` (make
+// example-extension).
+//
+// It speaks the editor's service protocol — JSON-RPC over stdio with
+// Content-Length framing — and fills the editor's data views with the
+// project's SQLite databases:
+//
+//   the table sheet             a database's tables, a page of rows at a time,
+//   sqlite.database             sorted where they are (ray/tableRows)
+//   the query sheet             a statement the reader writes, and its rows,
+//   sqlite.query_sheet          paged and sorted the same way
+//   the panel sqlite.schema     databases, tables, columns (ray/treeChildren);
+//                               a table opens its sheet, a column a detail
+//   the commands                Browse Database… (the file, or a choice) and
+//                               Run Query… (a query sheet on a database)
+//   the tools sqlite_schema     the tables and columns, and the rows of a
+//   and sqlite_query            read-only statement, for the agent
+//   the mention @sqlite         the schema of every database of the project
+//
+// It was written to find out what a service needs to show data (PLAN.md 9.4,
+// F3): it started with quick picks and the Output panel, and each view the
+// editor gained took over a part of it.
+//
+// Nothing it runs can write: each statement is one statement (the db
+// package's query refuses more), and the connection is put in query_only
+// before it runs.
+//
+// A statement the reader or the agent wrote may take long, so it runs in a
+// fiber of its own while the loop goes on hearing the editor. Past a second
+// it says so (ray/progress, naming the request, which keeps the editor
+// waiting), and the reader can cancel it: SQLite cannot be stopped from here
+// (the db package has no interrupt), so the answer is given up on and the
+// statement finishes unheard.
+//
+// A statement holds the worker its fiber is on (findings #582): the loop, on
+// another, goes on; two statements that land on the same worker run one
+// after the other.
+
+import std/fs;
+import std/io;
+import std/json;
+import std/time;
+import db/sqlite;
+
+// What the service knows between messages.
+struct State {
+    folder: string,
+    row_limit: int,
+    // The database the reader last chose: SQLite: Run Query… asks of it.
+    last_db: string,
+    next_id: int,
+    // The questions put to the reader (quick picks, inputs), by the id they
+    // were asked with, and what the answer is for.
+    waiting: Map<int, Waiting>,
+    // Statements running in fibers, by the editor's request id.
+    running: Map<int, Job>,
+    events: Channel<Event>,
+}
+
+// What the loop waits on, from either fiber: bytes from the editor (none:
+// stdin closed), or a statement's answer — its request, the result or the
+// error, and which.
+struct Event {
+    input: Option<bytes>,
+    answer: Option<(int, string, bool)>,
+}
+
+// A statement under way: what it answers, since when, and how many whole
+// seconds of it the reader has been told (0: none yet — a quick one never
+// shows).
+struct Job {
+    id: json.Json,
+    title: string,
+    started: int,
+    said: int,
+}
+
+// "pick_db" (then what it was picked for: its sheet, or a query sheet on
+// it), "shown" and "opened" (the editor saying it did).
+struct Waiting {
+    purpose: string,
+    db: string,
+    table: string,
+    // What the picked database is for: "browse" or "query".
+    then: string,
+}
+
+// A statement's answer: its columns, its rows (NULL as None), and whether
+// there were more than were taken.
+struct Rows {
+    columns: [string],
+    rows: [[Option<string>]],
+    more: bool,
+}
+
+const DB_EXTENSIONS: [string] = [".db", ".sqlite", ".sqlite3", ".db3"];
+
+const SKIP_DIRS: [string] = ["node_modules", "target", "dist", "build", "__pycache__"];
+
+const MAX_DEPTH: int = 5;
+
+const MAX_DATABASES: int = 50;
+
+const CELL_IN_TEXT: int = 200;
+
+const VIEW: string = "ray_sublime_statement";
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        folder: "",
+        row_limit: 100,
+        last_db: "",
+        next_id: 1,
+        waiting: Map.new(),
+        running: Map.new(),
+        events: Channel.new()
+    };
+    // stdin is read in a fiber of its own, so a statement's word on how it
+    // goes, and its answer, do not wait for the editor to say something.
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(events, Event { input: chunk, answer: Option.None });
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 250);
+        var draining = true;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    match (ev.answer) {
+                        Option.Some(done) => answered_job(st, done),
+                        Option.None => match (ev.input) {
+                            Option.Some(chunk) => {
+                                buf = buf + chunk;
+                            },
+                            Option.None => {
+                                running = false;
+                            },
+                        },
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        tell_progress(st);
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+// One message from the editor.
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        // The editor's answer to something asked of it: a reader's choice.
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (st.waiting.get(asked)) {
+            Option.Some(w) => {
+                st.waiting.remove(asked);
+                answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull));
+            },
+            Option.None => { },
+        }
+        return;
+    }
+    if (method == "initialize") {
+        st.folder = json.get_string(params, "folder").unwrap_or("");
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        reply(id, "{\"capabilities\": {}}");
+    } else if (method == "ray/didChangeSettings") {
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+    } else if (method == "ray/runCommand") {
+        // Answered at once: the command has five seconds, and what follows
+        // waits on the reader.
+        reply(id, "null");
+        let command = json.get_string(params, "command").unwrap_or("");
+        let context = json.member(params, "context").unwrap_or(json.Json.JNull);
+        let path = json.get_string(context, "path").unwrap_or("");
+        let node = json.get_string(context, "node").unwrap_or("");
+        if (command == "sqlite.column_info") {
+            column_info(st, node);
+            return;
+        }
+        if (command == "sqlite.open_table" && node.starts_with(TABLE_NODE)) {
+            // A table of the schema panel: its database in the table sheet,
+            // on that table.
+            let parts = node.substring(TABLE_NODE.len(), node.len()).split(SEP);
+            ask(
+                st,
+                "ray/showDocument",
+                json.obj().field("path", parts[0]).field("choice", parts[1]).render(),
+                Waiting { purpose: "shown", db: parts[0], table: parts[1], then: "" }
+            );
+        } else if (command == "sqlite.browse" || command == "sqlite.open_table") {
+            choose_db(st, if (is_db(path)) { path } else { "" }, "browse");
+        } else if (command == "sqlite.query") {
+            choose_db(st, st.last_db, "query");
+        } else if (command == "sqlite.chart") {
+            choose_db(st, if (is_db(path)) { path } else { st.last_db }, "chart");
+        }
+    } else if (method == "ray/callTool") {
+        let arguments = json.member(params, "arguments").unwrap_or(json.Json.JNull);
+        let tool = json.get_string(params, "tool").unwrap_or("");
+        let db = resolve(st, json.get_string(arguments, "database").unwrap_or(""));
+        if (tool == "sqlite_query") {
+            let sql = json.get_string(arguments, "sql").unwrap_or("");
+            let limit = st.row_limit;
+            start_job(st, id, "Querying ${last_part(db)} for the agent", fn() -> (string, bool) {
+                let said = match (run_query(db, sql, limit)) {
+                    Result.Ok(r) => rows_text(r),
+                    Result.Err(e) => "The statement failed: ${e}",
+                };
+                (tool_content(said), true)
+            });
+            return;
+        }
+        let said = if (tool == "sqlite_schema") { schema_text(db) } else { "No tool ${tool}" };
+        reply(id, tool_content(said));
+    } else if (method == "ray/viewMessage") {
+        view_message(st, params);
+    } else if (method == "ray/treeChildren") {
+        match (tree_children(st, params)) {
+            Result.Ok(nodes) => reply(id, nodes),
+            Result.Err(e) => fail(id, e),
+        }
+    } else if (method == "ray/tableRows") {
+        let query = json.get_string(params, "query").unwrap_or("").trim();
+        if (query != "") {
+            // A statement the reader wrote: it may take long.
+            let db = json.get_string(params, "context").unwrap_or("");
+            start_job(st, id, "Querying ${last_part(db)}", fn() -> (string, bool) {
+                match (query_rows(db, query, params)) {
+                    Result.Ok(rows) => (rows, true),
+                    Result.Err(e) => (e, false),
+                }
+            });
+            return;
+        }
+        match (table_rows(params)) {
+            Result.Ok(rows) => reply(id, rows),
+            Result.Err(e) => fail(id, e),
+        }
+    } else if (method == "ray/cancelProgress") {
+        // The reader pressed ×: the editor has given up on the answer, and so
+        // does this; the statement runs out on its own.
+        let token = json.get_string(params, "token").unwrap_or("");
+        for n in st.running.keys() {
+            if (token == "query-${n}") {
+                match (st.running.get(n)) {
+                    Option.Some(job) => fail(job.id, "cancelled"),
+                    Option.None => { },
+                }
+                st.running.remove(n);
+            }
+        }
+    } else if (method == "ray/resolveMention") {
+        reply(id, json.obj().field("text", mention_text(st)).render());
+    } else if (method == "ray/activate" || method == "initialized") {
+        // Nothing to do until something is asked.
+    } else if (method == "shutdown") {
+        reply(id, "null");
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+// --- statements under way ---
+
+// Runs `work` in a fiber; its answer is given when it comes (done_jobs).
+fn start_job(st: State, id: json.Json, title: string, work: fn() -> (string, bool)) -> unit {
+    let n = json.as_int(id).unwrap_or(-1);
+    st.running.insert(n, Job { id: id, title: title, started: time.now(), said: 0 });
+    let events = st.events;
+    let _t = spawn(fn() -> unit {
+        let answer = work();
+        send(events, Event { input: Option.None, answer: Option.Some((n, answer.0, answer.1)) });
+    });
+}
+
+// A statement's answer: replied to, and its progress ended. One the reader
+// cancelled is no longer running and is dropped.
+fn answered_job(st: State, done: (int, string, bool)) -> unit {
+    match (st.running.get(done.0)) {
+        Option.Some(job) => {
+            st.running.remove(done.0);
+            if (job.said > 0) {
+                tell("ray/progress", "{\"token\": ${quoted("query-${done.0}")}, \"done\": true}");
+            }
+            if (done.2) {
+                reply(job.id, done.1);
+            } else {
+                fail(job.id, done.1);
+            }
+        },
+        Option.None => { },
+    }
+}
+
+// A word, once a second, on each statement that has run past a second: it
+// names the request, which gives it its whole deadline again.
+fn tell_progress(st: State) -> unit {
+    let now = time.now();
+    for n in st.running.keys() {
+        match (st.running.get(n)) {
+            Option.Some(job) => {
+                let seconds = (now - job.started) / 1000;
+                if (seconds > job.said) {
+                    tell(
+                        "ray/progress",
+                        json.obj()
+                            .field("token", "query-${n}")
+                            .field("request", n)
+                            .field("title", job.title)
+                            .field("message", "${seconds} s")
+                            .field("cancellable", true)
+                            .render()
+                    );
+                    st.running.insert(
+                        n,
+                        Job { id: job.id, title: job.title, started: job.started, said: seconds }
+                    );
+                }
+            },
+            Option.None => { },
+        }
+    }
+}
+
+fn take_settings(st: State, settings: json.Json) -> unit {
+    let limit = json.get_int(settings, "sqlite.row_limit").unwrap_or(100);
+    st.row_limit = if (limit < 1) { 1 } else if (limit > 10000) { 10000 } else { limit };
+}
+
+// --- what the reader is asked ---
+
+// The database to work on: `given` when there is one, the only one of the
+// project, or the reader's choice among them.
+fn choose_db(st: State, given: string, then: string) -> unit {
+    if (given != "") {
+        chosen_db(st, given, then);
+        return;
+    }
+    let found = find_dbs(st.folder);
+    if (found.len() == 0) {
+        note("SQLite: no database in the project (${DB_EXTENSIONS.join(", ")})");
+        return;
+    }
+    if (found.len() == 1) {
+        chosen_db(st, found[0], then);
+        return;
+    }
+    var items = json.arr();
+    for path in found {
+        items = items.item(json.obj().field("label", relative(st, path)).field("path", path));
+    }
+    ask(
+        st,
+        "ray/quickPick",
+        json.obj().field("title", "SQLite database").field("items", items).render(),
+        Waiting { purpose: "pick_db", db: "", table: "", then: then }
+    );
+}
+
+fn chosen_db(st: State, db: string, then: string) -> unit {
+    st.last_db = db;
+    if (then == "chart") {
+        // What to chart: a statement whose first column labels the bars and
+        // whose second gives their length.
+        ask(
+            st,
+            "ray/input",
+            json.obj()
+                .field("title", "SQLite chart: ${relative(st, db)}")
+                .field("prompt", "A statement: the first column labels the bars, the second is their length")
+                .field("value", default_chart(db))
+                .render(),
+            Waiting { purpose: "chart_sql", db: db, table: "", then: "" }
+        );
+        return;
+    }
+    if (then == "query") {
+        // A query sheet on it: the reader writes, the editor runs it here
+        // (ray/tableRows with the query) and draws the rows under it.
+        let first = match (tables_of(db)) {
+            Result.Ok(tables) => if (tables.len() > 0) { tables[0].0 } else { "" },
+            Result.Err(_e) => "",
+        };
+        let text = if (first == "") {
+            "SELECT name, type FROM sqlite_master;\n"
+        } else {
+            "SELECT * FROM ${ident(first)};\n"
+        };
+        ask(
+            st,
+            "ray/openSheet",
+            json.obj()
+                .field("sheet", "sqlite.query_sheet")
+                .field("title", "${last_part(db)}.sql")
+                .field("text", text)
+                .field("context", db)
+                .render(),
+            Waiting { purpose: "opened", db: db, table: "", then: "" }
+        );
+        return;
+    }
+    // The database itself: the editor opens it in this extension's sheet,
+    // which asks for its rows (ray/tableRows).
+    ask(
+        st,
+        "ray/showDocument",
+        json.obj().field("path", db).render(),
+        Waiting { purpose: "shown", db: db, table: "", then: "" }
+    );
+}
+
+// A choice came back (null when the reader dismissed it).
+fn answered(st: State, w: Waiting, result: json.Json) -> unit {
+    if (json.is_null(result)) {
+        return;
+    }
+    if (w.purpose == "pick_db") {
+        chosen_db(st, json.get_string(result, "path").unwrap_or(""), w.then);
+    } else if (w.purpose == "chart_sql") {
+        let sql = json.as_string(result).unwrap_or("").trim();
+        if (sql == "") {
+            return;
+        }
+        // The chart sheet: its page asks for the data when it is up.
+        ask(
+            st,
+            "ray/openSheet",
+            json.obj()
+                .field("sheet", "sqlite.chart")
+                .field("title", "${last_part(w.db)} chart")
+                .field("context", "${w.db}${SEP}${sql}")
+                .render(),
+            Waiting { purpose: "opened", db: w.db, table: "", then: "" }
+        );
+    }
+}
+
+// --- the chart ---
+
+// A statement to start from: the first table's first column, counted.
+fn default_chart(db: string) -> string {
+    match (tables_of(db)) {
+        Result.Ok(tables) => {
+            if (tables.len() == 0) {
+                return "SELECT type, count(*) FROM sqlite_master GROUP BY type";
+            }
+            let first = tables[0].0;
+            match (open(db)) {
+                Result.Ok(c) => {
+                    let cols = sqlite.query(c, "PRAGMA table_info(${ident(first)})", []);
+                    sqlite.disconnect(c);
+                    match (cols) {
+                        Result.Ok(found) => {
+                            let name = if (found.len() > 1) { found[1][1] } else { found[0][1] };
+                            "SELECT ${ident(name)}, count(*) FROM ${ident(first)} GROUP BY 1"
+                        },
+                        Result.Err(_e) => "SELECT count(*) FROM ${ident(first)}",
+                    }
+                },
+                Result.Err(_e) => "",
+            }
+        },
+        Result.Err(_e) => "",
+    }
+}
+
+// What a chart sheet's page said: "ready" (send it the data) or "pick" (a bar
+// was clicked: its row, whole, in a detail).
+fn view_message(st: State, params: json.Json) -> unit {
+    let instance = json.get_int(params, "instance").unwrap_or(-1);
+    let context = json.get_string(params, "context").unwrap_or("");
+    let cut = context.index_of(SEP).unwrap_or(-1);
+    if (cut < 0) {
+        return;
+    }
+    let db = context.substring(0, cut);
+    let sql = context.substring(cut + SEP.len(), context.len());
+    let message = json.member(params, "message").unwrap_or(json.Json.JNull);
+    let kind = json.get_string(message, "type").unwrap_or("");
+    let got = run_query(db, sql, st.row_limit);
+    if (kind == "ready") {
+        let answer = match (got) {
+            Result.Ok(r) => {
+                var rows = json.arr();
+                for row in r.rows {
+                    let cells = cells_of(row, CELL_IN_TEXT);
+                    rows = rows.item(
+                        json.list(cells.slice(0, if (cells.len() > 2) { 2 } else { cells.len() }))
+                    );
+                }
+                json.obj()
+                    .field("type", "data")
+                    .field("title", sql)
+                    .field("columns", json.list(
+                    r.columns.slice(0, if (r.columns.len() > 2) { 2 } else { r.columns.len() })
+                ))
+                    .field("rows", rows)
+                    .field("more", r.more)
+            },
+            Result.Err(e) => json.obj().field("type", "error").field("message", "The statement failed: ${e}"),
+        };
+        tell(
+            "ray/postMessage",
+            json.obj().field("instance", instance).field("message", answer).render()
+        );
+    } else if (kind == "pick") {
+        let n = json.get_int(message, "row").unwrap_or(-1);
+        match (got) {
+            Result.Ok(r) => {
+                if (n >= 0 && n < r.rows.len()) {
+                    let cells = cells_of(r.rows[n], CELL_IN_TEXT);
+                    var fields = json.arr();
+                    var i = 0;
+                    for name in r.columns {
+                        fields = fields.item(json.obj()
+                            .field("name", name)
+                            .field("value", if (i < cells.len()) { cells[i] } else { "" }));
+                        i = i + 1;
+                    }
+                    tell(
+                        "ray/showDetail",
+                        json.obj().field("title", "row ${n + 1}").field("fields", fields).render()
+                    );
+                }
+            },
+            Result.Err(e) => note("SQLite: ${e}"),
+        }
+    }
+}
+
+// --- the panel ---
+
+// The schema panel, a level at a time: the project's databases, a database's
+// tables and views, a table's columns. A node's id says what it is and where:
+// "db\u{1}<path>", "table\u{1}<path>\u{1}<table>".
+const DB_NODE: string = "db\u{1}";
+
+const TABLE_NODE: string = "table\u{1}";
+
+const SEP: string = "\u{1}";
+
+const COLUMN_NODE: string = "column\u{1}";
+
+// A column of the schema panel, clicked: what SQLite says about it, in a
+// detail (ray/showDetail).
+fn column_info(st: State, node: string) -> unit {
+    if (!node.starts_with(COLUMN_NODE)) {
+        note("SQLite: pick a column in the SQLite panel to see it");
+        return;
+    }
+    // "column" SEP "table" SEP <path> SEP <table> SEP <column>
+    let parts = node.split(SEP);
+    if (parts.len() < 5) {
+        return;
+    }
+    let db = parts[2];
+    let table = parts[3];
+    let column = parts[4];
+    let c = match (open(db)) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            note("SQLite: ${e}");
+            return;
+        },
+    };
+    let info = sqlite.query_opt(c, "PRAGMA table_info(${ident(table)})", []);
+    sqlite.disconnect(c);
+    match (info) {
+        Result.Ok(cols) => {
+            for col in cols {
+                if (col[1].unwrap_or("") == column) {
+                    let value = fn(cell: Option<string>) -> json.Json {
+                        match (cell) {
+                            Option.Some(v) => json.Json.JStr(v),
+                            Option.None => json.Json.JNull,
+                        }
+                    };
+                    var fields = json.arr();
+                    fields = fields.item(json.obj().field("name", "table").field("value", table));
+                    fields = fields.item(json.obj()
+                        .field("name", "type")
+                        .field("value", value(col[2])));
+                    fields = fields.item(json.obj()
+                        .field("name", "not null")
+                        .field("value", if (col[3].unwrap_or("0") == "1") { "yes" } else { "no" }));
+                    fields = fields.item(json.obj()
+                        .field("name", "default")
+                        .field("value", value(col[4])));
+                    fields = fields.item(json.obj()
+                        .field("name", "primary key")
+                        .field("value", if (col[5].unwrap_or("0") != "0") { "yes" } else { "no" }));
+                    fields = fields.item(json.obj()
+                        .field("name", "position")
+                        .field("value", parse_int(col[0].unwrap_or("0")).unwrap_or(0) + 1));
+                    tell(
+                        "ray/showDetail",
+                        json.obj()
+                            .field("title", "${table}.${column}")
+                            .field("fields", fields)
+                            .render()
+                    );
+                }
+            }
+        },
+        Result.Err(e) => note("SQLite: ${e}"),
+    }
+}
+
+fn tree_children(st: State, params: json.Json) -> Result<string, string> {
+    let node = json.get_string(params, "node").unwrap_or("");
+    var nodes = json.arr();
+    if (node == "") {
+        for db in find_dbs(st.folder) {
+            nodes = nodes.item(json.obj()
+                .field("id", "${DB_NODE}${db}")
+                .field("label", relative(st, db))
+                .field("expandable", true));
+        }
+    } else if (node.starts_with(DB_NODE)) {
+        let db = node.substring(DB_NODE.len(), node.len());
+        for t in tables_of(db)? {
+            nodes = nodes.item(json.obj()
+                .field("id", "${TABLE_NODE}${db}${SEP}${t.0}")
+                .field("label", t.0)
+                .field("detail", "${t.1} · ${plural(t.2, "row")}")
+                .field("expandable", true)
+                .field("command", "sqlite.open_table"));
+        }
+    } else if (node.starts_with(TABLE_NODE)) {
+        let parts = node.substring(TABLE_NODE.len(), node.len()).split(SEP);
+        let c = open(parts[0])?;
+        let cols = sqlite.query(c, "PRAGMA table_info(${ident(parts[1])})", []);
+        sqlite.disconnect(c);
+        for col in cols? {
+            let kind = if (col[2] == "") { "" } else { col[2] };
+            let key = if (col[5] != "0") { " · primary key" } else { "" };
+            nodes = nodes.item(json.obj()
+                .field("id", "${COLUMN_NODE}${node}${SEP}${col[1]}")
+                .field("label", col[1])
+                .field("detail", "${kind}${key}")
+                .field("command", "sqlite.column_info"));
+        }
+    }
+    Result.Ok(json.obj().field("nodes", nodes).render())
+}
+
+// --- the sheet ---
+
+// A page of a table for the editor's table sheet (ray/tableRows): the tables
+// of the database as the choice, the chosen one's columns, `limit` rows from
+// `offset`, sorted by a column of it when asked, and how many there are.
+// A page of a table of a database file. A query sheet's statement is not
+// asked here: it runs as a job (heard, start_job).
+fn table_rows(params: json.Json) -> Result<string, string> {
+    let db = json.get_string(params, "path").unwrap_or("");
+    let tables = match (tables_of(db)) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            return Result.Err(e);
+        },
+    };
+    var choices: [string] = [];
+    for t in tables {
+        choices.push(t.0);
+    }
+    let asked = json.get_string(params, "choice").unwrap_or("");
+    let choice = if (choices.contains(asked)) {
+        asked
+    } else if (choices.len() > 0) {
+        choices[0]
+    } else {
+        ""
+    };
+    var columns = json.arr();
+    var rows = json.arr();
+    var total = 0;
+    if (choice != "") {
+        let c = match (open(db)) {
+            Result.Ok(v) => v,
+            Result.Err(e) => {
+                return Result.Err(e);
+            },
+        };
+        let _ro = sqlite.exec(c, "PRAGMA query_only = ON", []);
+        var names: [string] = [];
+        match (sqlite.query(c, "PRAGMA table_info(${ident(choice)})", [])) {
+            Result.Ok(cols) => {
+                for col in cols {
+                    names.push(col[1]);
+                    columns = columns.item(json.obj().field("name", col[1]).field("type", col[2]));
+                }
+            },
+            Result.Err(_e) => { },
+        }
+        total = match (sqlite.query(c, "SELECT count(*) FROM ${ident(choice)}", [])) {
+            Result.Ok(n) => parse_int(n[0][0]).unwrap_or(0),
+            Result.Err(_e) => 0,
+        };
+        // Sorted only by a column the table has: the name goes into the SQL.
+        let sort = json.member(params, "sort").unwrap_or(json.Json.JNull);
+        let column = json.get_string(sort, "column").unwrap_or("");
+        let order = if (names.contains(column)) {
+            let way = if (json.get_bool(sort, "descending").unwrap_or(false)) {
+                "DESC"
+            } else {
+                "ASC"
+            };
+            " ORDER BY ${ident(column)} ${way}"
+        } else {
+            ""
+        };
+        let limit = json.get_int(params, "limit").unwrap_or(200);
+        let offset = json.get_int(params, "offset").unwrap_or(0);
+        let got = sqlite.query_opt(
+            c,
+            "SELECT * FROM ${ident(choice)}${order} LIMIT ${limit} OFFSET ${offset}",
+            []
+        );
+        sqlite.disconnect(c);
+        match (got) {
+            Result.Ok(found) => {
+                for row in found {
+                    var cells = json.arr();
+                    for cell in row {
+                        cells = match (cell) {
+                            Option.Some(v) => cells.item(v),
+                            Option.None => cells.item(json.Json.JNull),
+                        };
+                    }
+                    rows = rows.item(cells);
+                }
+            },
+            Result.Err(e) => {
+                return Result.Err(e);
+            },
+        }
+    }
+    Result.Ok(json.obj()
+        .field("choices", json.list(choices))
+        .field("choice", choice)
+        .field("columns", columns)
+        .field("rows", rows)
+        .field("total", total)
+        .render())
+}
+
+// The rows of a query sheet's statement, a page of them, sorted when asked:
+// over a temporary view of it, so the columns have names and the paging and
+// sorting are SQLite's. A statement a view cannot hold (a PRAGMA) is run as
+// it is, its rows sliced here and not sorted.
+fn query_rows(db: string, sql: string, params: json.Json) -> Result<string, string> {
+    var statement = sql;
+    while (statement.ends_with(";")) {
+        statement = statement.substring(0, statement.len() - 1).trim();
+    }
+    let limit = json.get_int(params, "limit").unwrap_or(200);
+    let offset = json.get_int(params, "offset").unwrap_or(0);
+    let c = open(db)?;
+    let viewed = sqlite.query(c, "CREATE TEMP VIEW ${VIEW} AS ${statement}", []).is_ok();
+    let _ro = sqlite.exec(c, "PRAGMA query_only = ON", []);
+    var columns = json.arr();
+    var names: [string] = [];
+    var total = 0;
+    var got: Result<[[Option<string>]], string> = Result.Ok([]);
+    if (viewed) {
+        match (sqlite.query(c, "PRAGMA table_info(${VIEW})", [])) {
+            Result.Ok(cols) => {
+                for col in cols {
+                    names.push(col[1]);
+                    columns = columns.item(json.obj().field("name", col[1]).field("type", col[2]));
+                }
+            },
+            Result.Err(_e) => { },
+        }
+        total = match (sqlite.query(c, "SELECT count(*) FROM ${VIEW}", [])) {
+            Result.Ok(n) => parse_int(n[0][0]).unwrap_or(0),
+            Result.Err(_e) => 0,
+        };
+        let sort = json.member(params, "sort").unwrap_or(json.Json.JNull);
+        let column = json.get_string(sort, "column").unwrap_or("");
+        let order = if (names.contains(column)) {
+            let way = if (json.get_bool(sort, "descending").unwrap_or(false)) {
+                "DESC"
+            } else {
+                "ASC"
+            };
+            " ORDER BY ${ident(column)} ${way}"
+        } else {
+            ""
+        };
+        got = sqlite.query_opt(
+            c,
+            "SELECT * FROM ${VIEW}${order} LIMIT ${limit} OFFSET ${offset}",
+            []
+        );
+    } else {
+        let all = sqlite.query_opt(c, statement, []);
+        got = match (all) {
+            Result.Ok(rows) => {
+                total = rows.len();
+                if (rows.len() > 0) {
+                    var n = 1;
+                    for _cell in rows[0] {
+                        columns = columns.item(json.obj().field("name", "column ${n}"));
+                        n = n + 1;
+                    }
+                }
+                let from = if (offset > rows.len()) { rows.len() } else { offset };
+                let to = if (from + limit > rows.len()) { rows.len() } else { from + limit };
+                Result.Ok(rows.slice(from, to))
+            },
+            Result.Err(e) => Result.Err(e),
+        };
+    }
+    sqlite.disconnect(c);
+    var rows = json.arr();
+    for row in got? {
+        var cells = json.arr();
+        for cell in row {
+            cells = match (cell) {
+                Option.Some(v) => cells.item(v),
+                Option.None => cells.item(json.Json.JNull),
+            };
+        }
+        rows = rows.item(cells);
+    }
+    Result.Ok(json.obj()
+        .field("columns", columns)
+        .field("rows", rows)
+        .field("total", total)
+        .render())
+}
+
+// --- the databases ---
+
+// The project's database files, by extension, a few levels deep, leaving out
+// hidden folders and the usual build and dependency ones.
+fn find_dbs(folder: string) -> [string] {
+    var out: [string] = [];
+    if (folder != "") {
+        walk(folder, 0, out);
+    }
+    out
+}
+
+fn walk(dir: string, depth: int, out: [string]) -> unit {
+    if (depth > MAX_DEPTH || out.len() >= MAX_DATABASES) {
+        return;
+    }
+    let names = match (fs.list_dir(dir)) {
+        Result.Ok(v) => v,
+        Result.Err(_e) => {
+            return;
+        },
+    };
+    for name in names {
+        if (name.starts_with(".") || SKIP_DIRS.contains(name)) {
+            continue;
+        }
+        let path = "${dir}/${name}";
+        if (fs.is_dir(path)) {
+            walk(path, depth + 1, out);
+        } else if (is_db(path) && out.len() < MAX_DATABASES) {
+            out.push(path);
+        }
+    }
+}
+
+fn is_db(path: string) -> bool {
+    let lower = path.to_lower();
+    for ext in DB_EXTENSIONS {
+        if (lower.ends_with(ext)) {
+            return true;
+        }
+    }
+    false
+}
+
+// Each table and view: its name, its kind, how many rows, how many columns.
+fn tables_of(db: string) -> Result<[(string, string, int, int)], string> {
+    let c = open(db)?;
+    let listed = sqlite.query(
+        c,
+        "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        []
+    );
+    var out: [(string, string, int, int)] = [];
+    match (listed) {
+        Result.Ok(rows) => {
+            for row in rows {
+                let name = row[0];
+                let count = match (sqlite.query(c, "SELECT count(*) FROM ${ident(name)}", [])) {
+                    Result.Ok(n) => parse_int(n[0][0]).unwrap_or(0),
+                    Result.Err(_e) => 0,
+                };
+                let columns = match (sqlite.query(c, "PRAGMA table_info(${ident(name)})", [])) {
+                    Result.Ok(cols) => cols.len(),
+                    Result.Err(_e) => 0,
+                };
+                out.push((name, row[1], count, columns));
+            }
+        },
+        Result.Err(e) => {
+            sqlite.disconnect(c);
+            return Result.Err(e);
+        },
+    }
+    sqlite.disconnect(c);
+    Result.Ok(out)
+}
+
+// One statement, read-only, its first `limit` rows. The column names come
+// from a temporary view over it, made before the connection is put in
+// query_only (which forbids even that); a statement a view cannot hold (a
+// PRAGMA) gets its columns numbered.
+fn run_query(db: string, sql: string, limit: int) -> Result<Rows, string> {
+    var statement = sql.trim();
+    while (statement.ends_with(";")) {
+        statement = statement.substring(0, statement.len() - 1).trim();
+    }
+    if (statement == "") {
+        return Result.Err("there is no statement");
+    }
+    let c = open(db)?;
+    let viewed = sqlite.query(c, "CREATE TEMP VIEW ${VIEW} AS ${statement}", []).is_ok();
+    let _ro = sqlite.exec(c, "PRAGMA query_only = ON", []);
+    var columns: [string] = [];
+    if (viewed) {
+        match (sqlite.query(c, "PRAGMA table_info(${VIEW})", [])) {
+            Result.Ok(rows) => {
+                for row in rows {
+                    columns.push(row[1]);
+                }
+            },
+            Result.Err(_e) => { },
+        }
+    }
+    let asked = if (viewed) { "SELECT * FROM ${VIEW} LIMIT ${limit + 1}" } else { statement };
+    let got = sqlite.query_opt(c, asked, []);
+    sqlite.disconnect(c);
+    let rows = got?;
+    let more = rows.len() > limit;
+    let kept = if (more) { rows.slice(0, limit) } else { rows };
+    if (columns.len() == 0 && kept.len() > 0) {
+        var n = 1;
+        for _cell in kept[0] {
+            columns.push("column ${n}");
+            n = n + 1;
+        }
+    }
+    Result.Ok(Rows { columns: columns, rows: kept, more: more })
+}
+
+fn open(db: string) -> Result<sqlite.Conn, string> {
+    if (!fs.is_file(db)) {
+        return Result.Err("${db} is not there");
+    }
+    let c = sqlite.connect(db)?;
+    sqlite.busy_timeout(c, 2000);
+    Result.Ok(c)
+}
+
+// --- what is said ---
+
+fn schema_text(db: string) -> string {
+    match (tables_of(db)) {
+        Result.Ok(tables) => {
+            if (tables.len() == 0) {
+                return "${db} has no tables.";
+            }
+            var lines: [string] = ["${db}:"];
+            for t in tables {
+                lines.push("- ${t.1} ${t.0} (${plural(t.2, "row")}): ${columns_of(db, t.0)}");
+            }
+            lines.join("\n")
+        },
+        Result.Err(e) => "${db} could not be read: ${e}",
+    }
+}
+
+fn columns_of(db: string, table: string) -> string {
+    match (open(db)) {
+        Result.Ok(c) => {
+            let said = match (sqlite.query(c, "PRAGMA table_info(${ident(table)})", [])) {
+                Result.Ok(cols) => {
+                    var parts: [string] = [];
+                    for col in cols {
+                        let kind = if (col[2] == "") { "" } else { " ${col[2]}" };
+                        let key = if (col[5] != "0") { " primary key" } else { "" };
+                        parts.push("${col[1]}${kind}${key}");
+                    }
+                    parts.join(", ")
+                },
+                Result.Err(e) => "(${e})",
+            };
+            sqlite.disconnect(c);
+            said
+        },
+        Result.Err(e) => "(${e})",
+    }
+}
+
+// The rows as a Markdown table, for the agent.
+fn rows_text(r: Rows) -> string {
+    if (r.rows.len() == 0) {
+        return "No rows.";
+    }
+    var lines: [string] = [];
+    lines.push("| ${escape_cells(r.columns).join(" | ")} |");
+    var rule: [string] = [];
+    for _c in r.columns {
+        rule.push("---");
+    }
+    lines.push("| ${rule.join(" | ")} |");
+    for row in r.rows {
+        lines.push("| ${escape_cells(cells_of(row, CELL_IN_TEXT)).join(" | ")} |");
+    }
+    if (r.more) {
+        lines.push("(only the first ${r.rows.len()} rows)");
+    }
+    lines.join("\n")
+}
+
+fn mention_text(st: State) -> string {
+    let found = find_dbs(st.folder);
+    if (found.len() == 0) {
+        return "There is no SQLite database in the project.";
+    }
+    var parts: [string] = [];
+    for db in found.slice(0, if (found.len() > 5) { 5 } else { found.len() }) {
+        parts.push(schema_text(db).replace(db, relative(st, db)));
+    }
+    parts.join("\n\n")
+}
+
+// --- small things ---
+
+fn cells_of(row: [Option<string>], max: int) -> [string] {
+    var out: [string] = [];
+    for cell in row {
+        let text = match (cell) {
+            Option.Some(v) => v.replace("\n", " "),
+            Option.None => "NULL",
+        };
+        out.push(if (text.len() > max) { "${text.substring(0, max)}…" } else { text });
+    }
+    out
+}
+
+fn escape_cells(cells: [string]) -> [string] {
+    var out: [string] = [];
+    for c in cells {
+        out.push(c.replace("|", "\\|"));
+    }
+    out
+}
+
+// A path's last part: its file name.
+fn last_part(path: string) -> string {
+    let parts = path.split("/");
+    parts[parts.len() - 1]
+}
+
+// A name as SQL quotes it.
+fn ident(name: string) -> string {
+    "\"${name.replace("\"", "\"\"")}\""
+}
+
+fn plural(n: int, word: string) -> string {
+    if (n == 1) { "1 ${word}" } else { "${n} ${word}s" }
+}
+
+fn resolve(st: State, path: string) -> string {
+    if (path.starts_with("/")
+        || st.folder == ""
+        || (path.len() > 1 && path.substring(1, 2) == ":")) {
+        path
+    } else {
+        "${st.folder}/${path}"
+    }
+}
+
+fn relative(st: State, path: string) -> string {
+    if (st.folder != "" && path.starts_with("${st.folder}/")) {
+        path.substring(st.folder.len() + 1, path.len())
+    } else {
+        path
+    }
+}
+
+// --- the wire ---
+
+fn ask(st: State, method: string, params: string, w: Waiting) -> unit {
+    let id = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(id, w);
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": ${quoted(method)}, \"params\": ${params}}"
+    );
+}
+
+fn fail(id: json.Json, message: string) -> unit {
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": 1, \"message\": ${quoted(message)}}}"
+    );
+}
+
+fn note(text: string) -> unit {
+    tell("ray/showMessage", json.obj().field("message", text).render());
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn tool_content(said: string) -> string {
+    json.obj()
+        .field("content", json.arr().item(json.obj().field("type", "text").field("text", said)))
+        .render()
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}

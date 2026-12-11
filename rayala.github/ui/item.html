@@ -1,0 +1,140 @@
+<!--
+  rayala.github's item sheet: an issue or a pull request, with its comments
+  (and, for a pull request, its branches, size and checks). It runs in a
+  frame that cannot reach the network, the window or the disk: the service
+  sends what to show.
+
+    to the service     {type: "ready"}               the frame is up
+                       {type: "reload"}              the reader asked again
+    from the service   {type: "item", item: {...}}   what to show
+                       {type: "error", message}
+
+  Bodies are Markdown, shown as text: fenced code in a block, `code` inline,
+  the rest with its line breaks. Nothing in them is run or loaded.
+-->
+<style>
+  body { padding: 16px 22px; font-size: 13px; line-height: 1.5; max-width: 920px; }
+  h1 { font-size: 16px; font-weight: 600; margin: 0 0 6px; color: var(--fg); }
+  h1 .num { color: var(--panelhead); font-weight: 400; }
+  .meta { color: var(--panelhead); margin: 0 0 12px; }
+  .state { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; margin-right: 6px;
+           border: 1px solid var(--border); }
+  .state.open { color: var(--accent); border-color: var(--accent); }
+  .state.closed, .state.merged { color: var(--panelhead); }
+  .labels span { display: inline-block; margin: 0 4px 4px 0; padding: 0 7px; border-radius: 9px; font-size: 11px;
+                 border: 1px solid var(--border); color: var(--fg); }
+  .box { border: 1px solid var(--border); border-radius: 4px; margin: 0 0 12px; }
+  .box .head { padding: 5px 10px; border-bottom: 1px solid var(--border); background: var(--panel); color: var(--panelhead); font-size: 12px; }
+  .box .text { padding: 8px 12px; white-space: pre-wrap; word-wrap: break-word; }
+  .box .text pre { background: var(--panel); padding: 8px; border-radius: 3px; white-space: pre; overflow-x: auto;
+                   font-family: var(--font-mono); font-size: 12px; margin: 6px 0; }
+  .box .text code { font-family: var(--font-mono); font-size: 12px; background: var(--panel); padding: 0 3px; border-radius: 2px; }
+  .empty { color: var(--panelhead); font-style: italic; }
+  .pr { margin: 0 0 12px; font-family: var(--font-mono); font-size: 12px; color: var(--panelhead); }
+  .checks div { padding: 1px 0; }
+  .ok { color: var(--accent); } .bad { color: var(--danger); } .wait { color: var(--warning); }
+  .error { color: var(--danger); }
+  .link { color: var(--panelhead); font-family: var(--font-mono); font-size: 11px; user-select: all; }
+  button { font: inherit; font-size: 12px; float: right; }
+</style>
+<body>
+  <div id="root"><p class="empty">Asking GitHub…</p></div>
+<script>
+  const root = document.getElementById("root");
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  // Markdown as text: fenced blocks become <pre>, `spans` become <code>, and
+  // the rest keeps its line breaks. Built with text nodes only.
+  function markdown(text) {
+    const out = el("div", "text");
+    if (!text || !text.trim()) {
+      out.appendChild(el("span", "empty", "No description."));
+      return out;
+    }
+    const parts = text.replace(/\r\n/g, "\n").split(/^```[^\n]*\n?/m);
+    parts.forEach((part, i) => {
+      if (i % 2 === 1) {
+        out.appendChild(el("pre", null, part.replace(/\n$/, "")));
+        return;
+      }
+      part.split(/(`[^`\n]+`)/).forEach((bit) => {
+        if (bit.length > 2 && bit.startsWith("`") && bit.endsWith("`")) out.appendChild(el("code", null, bit.slice(1, -1)));
+        else out.appendChild(document.createTextNode(bit));
+      });
+    });
+    return out;
+  }
+
+  function when(iso) {
+    return iso ? iso.slice(0, 10) : "";
+  }
+
+  function box(head, body) {
+    const b = el("div", "box");
+    b.appendChild(el("div", "head", head));
+    b.appendChild(markdown(body));
+    return b;
+  }
+
+  function show(it) {
+    root.textContent = "";
+    const again = el("button", null, "Reload");
+    again.addEventListener("click", () => { ray.post({ type: "reload" }); });
+    root.appendChild(again);
+    const h = el("h1");
+    h.appendChild(document.createTextNode(it.title + " "));
+    h.appendChild(el("span", "num", "#" + it.number));
+    root.appendChild(h);
+    const meta = el("p", "meta");
+    meta.appendChild(el("span", "state " + it.state, it.state));
+    meta.appendChild(document.createTextNode(
+      (it.pull ? "pull request" : "issue") + " by " + it.author + " · opened " + when(it.created) +
+      (it.closed ? " · closed " + when(it.closed) : "") + " · " + it.comments.length + " comments"));
+    root.appendChild(meta);
+    if (it.labels.length) {
+      const labels = el("div", "labels");
+      it.labels.forEach((l) => labels.appendChild(el("span", null, l)));
+      root.appendChild(labels);
+    }
+    if (it.pull) {
+      const p = it.pull;
+      root.appendChild(el("p", "pr",
+        p.head + " → " + p.base + (p.draft ? " · draft" : "") + " · +" + p.additions + " −" + p.deletions +
+        " in " + p.files + " files" + (p.mergeable ? " · " + p.mergeable : "")));
+      if (p.checks.length) {
+        const checks = el("div", "box checks");
+        checks.appendChild(el("div", "head", "Checks"));
+        const list = el("div", "text");
+        p.checks.forEach((c) => {
+          const mark = c.conclusion === "success" ? ["✓", "ok"] : c.conclusion && c.conclusion !== "skipped" && c.conclusion !== "neutral"
+            ? ["✗", "bad"] : c.conclusion ? ["–", ""] : ["●", "wait"];
+          const row = el("div");
+          row.appendChild(el("span", mark[1], mark[0] + " "));
+          row.appendChild(document.createTextNode(c.name + "  " + (c.conclusion || c.status)));
+          list.appendChild(row);
+        });
+        checks.appendChild(list);
+        root.appendChild(checks);
+      }
+    }
+    root.appendChild(box(it.author + " · " + when(it.created), it.body));
+    it.comments.forEach((c) => root.appendChild(box(c.author + " · " + when(c.created), c.body)));
+    root.appendChild(el("p", "link", it.url));
+  }
+
+  ray.onMessage((m) => {
+    if (m.type === "item") show(m.item);
+    else if (m.type === "error") {
+      root.textContent = "";
+      root.appendChild(el("p", "error", m.message));
+    }
+  });
+  ray.post({ type: "ready" });
+</script>
+</body>

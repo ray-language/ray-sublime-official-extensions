@@ -1,0 +1,1129 @@
+// The GitHub service: an extension's own program, in raylang with the net
+// package (an HTTPS client), built with `ray build --native` (make
+// example-extension).
+//
+// It speaks the editor's service protocol (JSON-RPC over stdio with
+// Content-Length framing) and shows the open folder's GitHub repository —
+// the one its git remote "origin" names:
+//
+//   the panel github.items     Pull requests, Issues (the open ones) and the
+//                              current branch's checks (ray/treeChildren); an
+//                              item opens its sheet
+//   the web sheet github.item  an issue or a pull request: its description
+//                              and comments, and a pull request's branches,
+//                              size and checks (ui/item.html)
+//   the status bar             the current branch's checks, looked at every
+//                              minute; clicked, they are shown whole
+//   the tools github_list      the open pull requests or issues, and one of
+//   and github_item            them whole, for the agent
+//
+// The token: the one the reader gave (GitHub: Sign In with a Token…, kept in
+// the keychain as the secret "token"), or else the GitHub CLI's (`gh auth
+// token`, asked once and never kept), or else none — enough for a public
+// repository, at GitHub's lower rate.
+//
+// Only the loop writes to stdout: a fiber hands what it has to say to the
+// loop (Event.out), so two fibers' messages never mix. And no fiber calls a
+// closure made in the function that spawned it (findings #584).
+
+import std/fs;
+import std/io;
+import std/json;
+import std/process;
+import std/time;
+import net/http;
+
+struct State {
+    folder: string,
+    // "owner/name", or "" when the folder is not a GitHub repository.
+    repo: string,
+    gitdir: string,
+    token: string,
+    // Where the token came from: "keychain", "gh" or "".
+    source: string,
+    loaded: bool,
+    parked: [Parked],
+    next_id: int,
+    waiting: Map<int, Waiting>,
+    running: Map<int, Job>,
+    events: Channel<Event>,
+    // When the checks were last looked at, and whether a look is under way.
+    checked_at: int,
+    checking: bool,
+}
+
+struct Event {
+    input: Option<bytes>,
+    answer: Option<(int, string, bool)>,
+    out: Option<string>,
+    // A look at the checks is over.
+    checked: bool,
+}
+
+struct Job {
+    id: json.Json,
+    title: string,
+    started: int,
+    said: int,
+}
+
+struct Parked {
+    id: json.Json,
+    method: string,
+    params: json.Json,
+}
+
+struct Waiting {
+    purpose: string,
+}
+
+// What the API answers about a branch's checks.
+struct Check {
+    name: string,
+    status: string,
+    conclusion: string,
+}
+
+const API: string = "https://api.github.com";
+
+const TIMEOUT_MS: int = 15000;
+
+const CHECK_EVERY_MS: int = 60000;
+
+const SEP: string = "\u{1}";
+
+const ITEM_NODE: string = "item\u{1}";
+
+const FAILED: [string] = [
+    "failure",
+    "timed_out",
+    "cancelled",
+    "action_required",
+    "startup_failure"
+];
+
+const GH_PLACES: [string] = ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"];
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        folder: "",
+        repo: "",
+        gitdir: "",
+        token: "",
+        source: "",
+        loaded: false,
+        parked: [],
+        next_id: 1,
+        waiting: Map.new(),
+        running: Map.new(),
+        events: Channel.new(),
+        checked_at: 0,
+        checking: false
+    };
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(
+                events,
+                Event { input: chunk, answer: Option.None, out: Option.None, checked: false }
+            );
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 250);
+        var draining = true;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    match (ev.out) {
+                        Option.Some(text) => say(text),
+                        Option.None => { },
+                    }
+                    if (ev.checked) {
+                        st.checking = false;
+                    }
+                    match (ev.answer) {
+                        Option.Some(done) => answered_job(st, done),
+                        Option.None => { },
+                    }
+                    let quiet = ev.out.is_some() || ev.answer.is_some() || ev.checked;
+                    if (!quiet) {
+                        match (ev.input) {
+                            Option.Some(chunk) => {
+                                buf = buf + chunk;
+                            },
+                            Option.None => {
+                                running = false;
+                            },
+                        }
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        tell_progress(st);
+        if (st.loaded
+            && st.repo != ""
+            && !st.checking
+            && time.now() - st.checked_at >= CHECK_EVERY_MS) {
+            look_at_checks(st);
+        }
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (st.waiting.get(asked)) {
+            Option.Some(w) => {
+                st.waiting.remove(asked);
+                let failed = json.member(msg, "error").is_some();
+                answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull), failed);
+            },
+            Option.None => { },
+        }
+        return;
+    }
+    if (method == "initialize") {
+        st.folder = json.get_string(params, "folder").unwrap_or("");
+        reply(id, "{\"capabilities\": {}}");
+        find_repo(st);
+        ask(
+            st,
+            "ray/getSecret",
+            json.obj().field("name", "token").render(),
+            Waiting { purpose: "token" }
+        );
+        return;
+    }
+    if (method == "ray/activate" || method == "initialized") {
+        return;
+    }
+    if (method == "shutdown") {
+        reply(id, "null");
+        return;
+    }
+    if (method == "ray/cancelProgress") {
+        let token = json.get_string(params, "token").unwrap_or("");
+        for n in st.running.keys() {
+            if (token == "github-${n}") {
+                match (st.running.get(n)) {
+                    Option.Some(job) => fail(job.id, "cancelled"),
+                    Option.None => { },
+                }
+                st.running.remove(n);
+            }
+        }
+        return;
+    }
+    if (!st.loaded) {
+        st.parked.push(Parked { id: id, method: method, params: params });
+        return;
+    }
+    serve(st, id, method, params);
+}
+
+fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
+    let repo = st.repo;
+    let token = st.token;
+    if (method == "ray/runCommand") {
+        reply(id, "null");
+        let command = json.get_string(params, "command").unwrap_or("");
+        let context = json.member(params, "context").unwrap_or(json.Json.JNull);
+        let node = json.get_string(context, "node").unwrap_or("");
+        if (command == "github.sign_in") {
+            ask(
+                st,
+                "ray/input",
+                json.obj()
+                    .field("title", "GitHub token")
+                    .field("prompt", "A personal access token (classic: repo scope; fine-grained: issues, pull requests, checks and contents, read-only)")
+                    .field("password", true)
+                    .render(),
+                Waiting { purpose: "sign_in" }
+            );
+        } else if (command == "github.sign_out") {
+            if (st.source == "keychain") {
+                ask(
+                    st,
+                    "ray/setSecret",
+                    json.obj().field("name", "token").field("value", "").render(),
+                    Waiting { purpose: "forgot" }
+                );
+                st.token = "";
+                st.source = "";
+                note("GitHub: signed out; the token was taken out of the keychain");
+                refresh(st);
+            } else if (st.source == "gh") {
+                note("GitHub: the token is the GitHub CLI's; sign out there (gh auth logout)");
+            } else {
+                note("GitHub: not signed in");
+            }
+        } else if (command == "github.refresh") {
+            find_repo(st);
+            refresh(st);
+        } else if (command == "github.open_number") {
+            if (repo == "") {
+                note(no_repo_text(st));
+                return;
+            }
+            ask(
+                st,
+                "ray/input",
+                json.obj()
+                    .field("title", "Open in ${repo}")
+                    .field("prompt", "The issue's or pull request's number")
+                    .render(),
+                Waiting { purpose: "number" }
+            );
+        } else if (command == "github.open_item" && node.starts_with(ITEM_NODE)) {
+            open_item(st, node.substring(ITEM_NODE.len(), node.len()));
+        } else if (command == "github.checks") {
+            if (repo == "") {
+                note(no_repo_text(st));
+                return;
+            }
+            let branch = branch_of(st.gitdir);
+            let events = st.events;
+            let _f = spawn(fn() -> unit {
+                let text = match (checks_of(token, repo, branch)) {
+                    Result.Ok(checks) => notification(
+                        "ray/showDetail",
+                        json.obj()
+                            .field("title", "Checks of ${branch}")
+                            .field("fields", check_fields(checks))
+                            .render()
+                    ),
+                    Result.Err(e) => note_text("GitHub: ${e}"),
+                };
+                send(events, out_event(text));
+            });
+        }
+    } else if (method == "ray/treeChildren") {
+        let node = json.get_string(params, "node").unwrap_or("");
+        if (repo == "") {
+            reply(
+                id,
+                json.obj()
+                    .field("nodes", json.arr().item(json.obj().field("id", "none").field("label", no_repo_text(st))))
+                    .render()
+            );
+            return;
+        }
+        if (node == "") {
+            let branch = branch_of(st.gitdir);
+            reply(
+                id,
+                json.obj()
+                    .field("nodes", json.arr()
+                    .item(json.obj()
+                    .field("id", "pulls")
+                    .field("label", "Pull requests")
+                    .field("detail", repo)
+                    .field("expandable", true))
+                    .item(json.obj().field("id", "issues").field("label", "Issues").field("expandable", true))
+                    .item(json.obj()
+                    .field("id", "checks")
+                    .field("label", "Checks")
+                    .field("detail", branch)
+                    .field("expandable", true)))
+                    .render()
+            );
+            return;
+        }
+        let branch = branch_of(st.gitdir);
+        start_job(st, id, "Asking GitHub", fn() -> (string, bool) {
+            match (tree_children(token, repo, branch, node)) {
+                Result.Ok(nodes) => (json.obj().field("nodes", nodes).render(), true),
+                Result.Err(e) => (e, false),
+            }
+        });
+    } else if (method == "ray/viewMessage") {
+        let instance = json.get_int(params, "instance").unwrap_or(-1);
+        let number = parse_int(json.get_string(params, "context").unwrap_or("")).unwrap_or(0);
+        let events = st.events;
+        let _f = spawn(fn() -> unit {
+            let message = match (item_of(token, repo, number)) {
+                Result.Ok(item) => json.obj().field("type", "item").field("item", item),
+                Result.Err(e) => json.obj().field("type", "error").field("message", e),
+            };
+            send(
+                events,
+                out_event(
+                    notification(
+                        "ray/postMessage",
+                        json.obj().field("instance", instance).field("message", message).render()
+                    )
+                )
+            );
+        });
+    } else if (method == "ray/callTool") {
+        let arguments = json.member(params, "arguments").unwrap_or(json.Json.JNull);
+        let tool = json.get_string(params, "tool").unwrap_or("");
+        if (repo == "") {
+            reply(id, tool_content(no_repo_text(st)));
+            return;
+        }
+        if (tool == "github_list") {
+            let kind = json.get_string(arguments, "kind").unwrap_or("issues");
+            let state = json.get_string(arguments, "state").unwrap_or("open");
+            start_job(st, id, "Asking GitHub for the agent", fn() -> (string, bool) {
+                let said = match (list_text(token, repo, kind, state)) {
+                    Result.Ok(t) => t,
+                    Result.Err(e) => "GitHub did not answer: ${e}",
+                };
+                (tool_content(said), true)
+            });
+        } else if (tool == "github_item") {
+            let number = json.get_int(arguments, "number").unwrap_or(0);
+            start_job(st, id, "Asking GitHub for the agent", fn() -> (string, bool) {
+                let said = match (item_of(token, repo, number)) {
+                    Result.Ok(item) => item_text(item.render()),
+                    Result.Err(e) => "GitHub did not answer: ${e}",
+                };
+                (tool_content(said), true)
+            });
+        } else {
+            reply(id, tool_content("No tool ${tool}"));
+        }
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+// An answer from the editor.
+fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
+    if (w.purpose == "token") {
+        let kept = if (failed) { "" } else { json.as_string(result).unwrap_or("") };
+        if (kept != "") {
+            st.token = kept;
+            st.source = "keychain";
+        } else {
+            let from_gh = gh_token();
+            if (from_gh != "") {
+                st.token = from_gh;
+                st.source = "gh";
+            }
+        }
+        st.loaded = true;
+        let parked = st.parked;
+        st.parked = [];
+        for p in parked {
+            serve(st, p.id, p.method, p.params);
+        }
+        return;
+    }
+    if (w.purpose == "forgot" || w.purpose == "saved" || w.purpose == "opened") {
+        if (failed) {
+            note("GitHub: the editor would not do it");
+        }
+        return;
+    }
+    if (json.is_null(result)) {
+        return;
+    }
+    if (w.purpose == "sign_in") {
+        let token = json.as_string(result).unwrap_or("").trim();
+        if (token == "") {
+            return;
+        }
+        st.token = token;
+        st.source = "keychain";
+        ask(
+            st,
+            "ray/setSecret",
+            json.obj().field("name", "token").field("value", token).render(),
+            Waiting { purpose: "saved" }
+        );
+        let events = st.events;
+        let _f = spawn(fn() -> unit {
+            let said = match (api_get(token, "/user")) {
+                Result.Ok(me) => "GitHub: signed in as ${json.get_string(me, "login").unwrap_or("?")}",
+                Result.Err(e) => "GitHub: the token was kept, but GitHub says: ${e}",
+            };
+            send(events, out_event(note_text(said)));
+        });
+        refresh(st);
+    } else if (w.purpose == "number") {
+        var text = json.as_string(result).unwrap_or("").trim();
+        if (text.starts_with("#")) {
+            text = text.substring(1, text.len());
+        }
+        match (parse_int(text)) {
+            Option.Some(n) => open_item(st, "${n}"),
+            Option.None => note("GitHub: ${text} is not a number"),
+        }
+    }
+}
+
+fn refresh(st: State) -> unit {
+    tell("ray/refreshPanel", json.obj().field("panel", "github.items").render());
+    st.checked_at = 0;
+}
+
+fn open_item(st: State, number: string) -> unit {
+    ask(
+        st,
+        "ray/openSheet",
+        json.obj()
+            .field("sheet", "github.item")
+            .field("title", "#${number}")
+            .field("context", number)
+            .render(),
+        Waiting { purpose: "opened" }
+    );
+}
+
+// The GitHub CLI's token, when it is installed and signed in; "" otherwise.
+fn gh_token() -> string {
+    for place in GH_PLACES {
+        if (place.contains("/") && !fs.is_file(place)) {
+            continue;
+        }
+        match (process.cmd(place, ["auth", "token"]).timeout_ms(3000).run()) {
+            Result.Ok(out) => {
+                match (out.exit) {
+                    process.Exit.Code(0) => {
+                        let token = from_utf8(out.stdout).unwrap_or("").trim();
+                        if (token != "") {
+                            return token;
+                        }
+                    },
+                    _ => { },
+                }
+            },
+            Result.Err(_e) => { },
+        }
+    }
+    ""
+}
+
+// --- the repository ---
+
+// The folder's repository: its git directory (a worktree's .git is a file
+// naming it), and "owner/name" from the "origin" remote when it is GitHub's.
+fn find_repo(st: State) -> unit {
+    st.repo = "";
+    st.gitdir = "";
+    if (st.folder == "") {
+        return;
+    }
+    let dot = "${st.folder}/.git";
+    var gitdir = dot;
+    if (fs.is_file(dot)) {
+        let text = fs.read_file(dot).unwrap_or("").trim();
+        if (text.starts_with("gitdir:")) {
+            let named = text.substring("gitdir:".len(), text.len()).trim();
+            gitdir = if (named.starts_with("/") || (named.len() > 1 && named.substring(1, 2) == ":")) {
+                named
+            } else {
+                "${st.folder}/${named}"
+            };
+        }
+    } else if (!fs.is_dir(dot)) {
+        return;
+    }
+    st.gitdir = gitdir;
+    // A worktree's config is its common directory's.
+    var common = gitdir;
+    let named_common = fs.read_file("${gitdir}/commondir").unwrap_or("").trim();
+    if (named_common != "") {
+        common = if (named_common.starts_with("/")) {
+            named_common
+        } else {
+            "${gitdir}/${named_common}"
+        };
+    }
+    let config = fs.read_file("${common}/config").unwrap_or("");
+    st.repo = github_repo(origin_url(config));
+}
+
+// The url of [remote "origin"] in a git config.
+pub fn origin_url(config: string) -> string {
+    var in_origin = false;
+    for raw in config.split("\n") {
+        let line = raw.trim();
+        if (line.starts_with("[")) {
+            in_origin = line.replace(" ", "") == "[remote\"origin\"]";
+            continue;
+        }
+        if (in_origin && line.starts_with("url")) {
+            let eq = line.index_of("=").unwrap_or(-1);
+            if (eq >= 0) {
+                return line.substring(eq + 1, line.len()).trim();
+            }
+        }
+    }
+    ""
+}
+
+// "owner/name" from a GitHub remote URL (https, ssh or scp-like); "" for one
+// that is not GitHub's.
+pub fn github_repo(url: string) -> string {
+    var rest = "";
+    for prefix in [
+        "https://github.com/",
+        "http://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+        "git://github.com/"
+    ] {
+        if (url.starts_with(prefix)) {
+            rest = url.substring(prefix.len(), url.len());
+        }
+    }
+    if (rest == "") {
+        // https://user@github.com/owner/name
+        let at = url.index_of("@github.com/").unwrap_or(-1);
+        if (url.starts_with("https://") && at >= 0) {
+            rest = url.substring(at + "@github.com/".len(), url.len());
+        }
+    }
+    if (rest.ends_with("/")) {
+        rest = rest.substring(0, rest.len() - 1);
+    }
+    if (rest.ends_with(".git")) {
+        rest = rest.substring(0, rest.len() - 4);
+    }
+    let parts = rest.split("/");
+    if (parts.len() != 2 || parts[0] == "" || parts[1] == "") {
+        return "";
+    }
+    rest
+}
+
+// The checked-out branch, or "" for a detached HEAD.
+fn branch_of(gitdir: string) -> string {
+    if (gitdir == "") {
+        return "";
+    }
+    let head = fs.read_file("${gitdir}/HEAD").unwrap_or("").trim();
+    if (head.starts_with("ref: refs/heads/")) {
+        head.substring("ref: refs/heads/".len(), head.len())
+    } else {
+        ""
+    }
+}
+
+fn no_repo_text(st: State) -> string {
+    if (st.gitdir == "") {
+        "The open folder is not a git repository"
+    } else {
+        "The open folder's git remote \"origin\" is not on GitHub"
+    }
+}
+
+// --- the API ---
+
+fn api_get(token: string, path: string) -> Result<json.Json, string> {
+    var headers: Map<string, string> = Map.new();
+    headers.insert("Accept", "application/vnd.github+json");
+    headers.insert("X-GitHub-Api-Version", "2022-11-28");
+    headers.insert("User-Agent", "ray-sublime");
+    if (token != "") {
+        headers.insert("Authorization", "Bearer ${token}");
+    }
+    let nothing: [int] = [];
+    let r = http.request_bytes("GET", "${API}${path}", bytes_of(nothing), headers, TIMEOUT_MS)?;
+    let text = from_utf8(r.body).unwrap_or("");
+    let body = json.parse(text).unwrap_or(json.Json.JNull);
+    if (r.status >= 200 && r.status < 300) {
+        return Result.Ok(body);
+    }
+    let said = json.get_string(body, "message").unwrap_or("HTTP ${r.status}");
+    let remaining = http.header(r, "x-ratelimit-remaining").unwrap_or("");
+    if (r.status == 401) {
+        return Result.Err("GitHub refused the token (${said}): GitHub: Sign In with a Token…");
+    }
+    if ((r.status == 403 || r.status == 429) && remaining == "0") {
+        let hint = if (token == "") { "; signed in, the limit is higher" } else { "" };
+        return Result.Err("GitHub's rate limit is spent for now${hint}");
+    }
+    if (r.status == 404 && token == "") {
+        return Result.Err(
+            "not found: a private repository needs a token (GitHub: Sign In with a Token…)"
+        );
+    }
+    Result.Err("${said} (HTTP ${r.status})")
+}
+
+fn checks_of(token: string, repo: string, branch: string) -> Result<[Check], string> {
+    if (branch == "") {
+        return Result.Err("no branch is checked out");
+    }
+    let got = api_get(token, "/repos/${repo}/commits/${url_part(branch)}/check-runs?per_page=100")?;
+    var out: [Check] = [];
+    for run in json.get_array(got, "check_runs").unwrap_or([]) {
+        out.push(
+            Check {
+                name: json.get_string(run, "name").unwrap_or(""),
+                status: json.get_string(run, "status").unwrap_or(""),
+                conclusion: json.get_string(run, "conclusion").unwrap_or("")
+            }
+        );
+    }
+    Result.Ok(out)
+}
+
+// The status bar's text for a branch's checks: "" when there are none.
+pub fn checks_summary(checks: [Check]) -> string {
+    if (checks.len() == 0) {
+        return "";
+    }
+    var failed = 0;
+    var waiting = 0;
+    for c in checks {
+        if (c.conclusion == "") {
+            waiting = waiting + 1;
+        } else if (FAILED.contains(c.conclusion)) {
+            failed = failed + 1;
+        }
+    }
+    if (failed > 0) {
+        "✗ ${failed} of ${checks.len()} checks failed"
+    } else if (waiting > 0) {
+        "● ${waiting} of ${checks.len()} checks running"
+    } else {
+        "✓ checks passed"
+    }
+}
+
+fn check_fields(checks: [Check]) -> json.Arr {
+    var fields = json.arr();
+    for c in checks {
+        fields = fields.item(json.obj()
+            .field("name", c.name)
+            .field("value", if (c.conclusion == "") { c.status } else { c.conclusion }));
+    }
+    fields
+}
+
+// Every minute, in a fiber: the branch's checks, as the status bar item.
+fn look_at_checks(st: State) -> unit {
+    st.checking = true;
+    st.checked_at = time.now();
+    let token = st.token;
+    let repo = st.repo;
+    let branch = branch_of(st.gitdir);
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        let text = match (checks_of(token, repo, branch)) {
+            Result.Ok(checks) => checks_summary(checks),
+            Result.Err(_e) => "",
+        };
+        let params = json.obj()
+            .field("text", text)
+            .field("tooltip", "The checks of ${branch} on GitHub (${repo})")
+            .field("command", "github.checks")
+            .render();
+        send(
+            events,
+            Event {
+                input: Option.None,
+                answer: Option.None,
+                out: Option.Some(notification("ray/setStatus", params)),
+                checked: true
+            }
+        );
+    });
+}
+
+fn tree_children(
+    token: string,
+    repo: string,
+    branch: string,
+    node: string
+) -> Result<json.Arr, string> {
+    var nodes = json.arr();
+    if (node == "pulls") {
+        for pr in json.as_array(api_get(token, "/repos/${repo}/pulls?state=open&per_page=50")?)
+            .unwrap_or([]) {
+            let n = json.get_int(pr, "number").unwrap_or(0);
+            let draft = if (json.get_bool(pr, "draft").unwrap_or(false)) { " · draft" } else { "" };
+            nodes = nodes.item(json.obj()
+                .field("id", "${ITEM_NODE}${n}")
+                .field("label", "#${n} ${json.get_string(pr, "title").unwrap_or("")}")
+                .field("detail", "${login_of(pr)}${draft}")
+                .field("command", "github.open_item"));
+        }
+    } else if (node == "issues") {
+        for it in json.as_array(api_get(token, "/repos/${repo}/issues?state=open&per_page=50")?)
+            .unwrap_or([]) {
+            if (json.member(it, "pull_request").is_some()) {
+                continue;
+            }
+            let n = json.get_int(it, "number").unwrap_or(0);
+            nodes = nodes.item(json.obj()
+                .field("id", "${ITEM_NODE}${n}")
+                .field("label", "#${n} ${json.get_string(it, "title").unwrap_or("")}")
+                .field("detail", login_of(it))
+                .field("command", "github.open_item"));
+        }
+    } else if (node == "checks") {
+        for c in checks_of(token, repo, branch)? {
+            nodes = nodes.item(json.obj()
+                .field("id", "check${SEP}${c.name}")
+                .field("label", c.name)
+                .field("detail", if (c.conclusion == "") { c.status } else { c.conclusion }));
+        }
+    }
+    Result.Ok(nodes)
+}
+
+fn login_of(j: json.Json) -> string {
+    json.get_string(json.member(j, "user").unwrap_or(json.Json.JNull), "login").unwrap_or("")
+}
+
+// An issue or a pull request, whole, as the item sheet shows it.
+fn item_of(token: string, repo: string, number: int) -> Result<json.Obj, string> {
+    if (repo == "") {
+        return Result.Err("the open folder is not a GitHub repository");
+    }
+    if (number <= 0) {
+        return Result.Err("no such number");
+    }
+    let it = api_get(token, "/repos/${repo}/issues/${number}")?;
+    var comments = json.arr();
+    for c in json.as_array(api_get(token, "/repos/${repo}/issues/${number}/comments?per_page=100")?)
+        .unwrap_or([]) {
+        comments = comments.item(json.obj()
+            .field("author", login_of(c))
+            .field("body", json.get_string(c, "body").unwrap_or(""))
+            .field("created", json.get_string(c, "created_at").unwrap_or("")));
+    }
+    var labels: [string] = [];
+    for l in json.get_array(it, "labels").unwrap_or([]) {
+        labels.push(json.get_string(l, "name").unwrap_or(""));
+    }
+    var state = json.get_string(it, "state").unwrap_or("");
+    var out = json.obj()
+        .field("number", number)
+        .field("title", json.get_string(it, "title").unwrap_or(""))
+        .field("author", login_of(it))
+        .field("created", json.get_string(it, "created_at").unwrap_or(""))
+        .field("closed", json.get_string(it, "closed_at").unwrap_or(""))
+        .field("body", json.get_string(it, "body").unwrap_or(""))
+        .field("labels", json.list(labels))
+        .field("comments", comments)
+        .field("url", json.get_string(it, "html_url").unwrap_or(""));
+    if (json.member(it, "pull_request").is_some()) {
+        let pr = api_get(token, "/repos/${repo}/pulls/${number}")?;
+        if (json.get_string(pr, "merged_at").unwrap_or("") != "") {
+            state = "merged";
+        }
+        let head = json.member(pr, "head").unwrap_or(json.Json.JNull);
+        let base = json.member(pr, "base").unwrap_or(json.Json.JNull);
+        let sha = json.get_string(head, "sha").unwrap_or("");
+        var checks = json.arr();
+        match (api_get(token, "/repos/${repo}/commits/${sha}/check-runs?per_page=100")) {
+            Result.Ok(got) => {
+                for run in json.get_array(got, "check_runs").unwrap_or([]) {
+                    checks = checks.item(json.obj()
+                        .field("name", json.get_string(run, "name").unwrap_or(""))
+                        .field("status", json.get_string(run, "status").unwrap_or(""))
+                        .field("conclusion", json.get_string(run, "conclusion").unwrap_or("")));
+                }
+            },
+            Result.Err(_e) => { },
+        }
+        out = out.field(
+            "pull",
+            json.obj()
+                .field("head", json.get_string(head, "ref").unwrap_or(""))
+                .field("base", json.get_string(base, "ref").unwrap_or(""))
+                .field("draft", json.get_bool(pr, "draft").unwrap_or(false))
+                .field("additions", json.get_int(pr, "additions").unwrap_or(0))
+                .field("deletions", json.get_int(pr, "deletions").unwrap_or(0))
+                .field("files", json.get_int(pr, "changed_files").unwrap_or(0))
+                .field("mergeable", json.get_string(pr, "mergeable_state").unwrap_or(""))
+                .field("checks", checks)
+        );
+    }
+    Result.Ok(out.field("state", state))
+}
+
+// --- what is said to the agent ---
+
+fn list_text(token: string, repo: string, kind: string, state: string) -> Result<string, string> {
+    let which = if (state == "closed" || state == "all") { state } else { "open" };
+    let path = if (kind == "pulls") {
+        "/repos/${repo}/pulls?state=${which}&per_page=50"
+    } else {
+        "/repos/${repo}/issues?state=${which}&per_page=50"
+    };
+    var lines: [string] = [];
+    for it in json.as_array(api_get(token, path)?).unwrap_or([]) {
+        if (kind != "pulls" && json.member(it, "pull_request").is_some()) {
+            continue;
+        }
+        var labels: [string] = [];
+        for l in json.get_array(it, "labels").unwrap_or([]) {
+            labels.push(json.get_string(l, "name").unwrap_or(""));
+        }
+        let tagged = if (labels.len() > 0) { " [${labels.join(", ")}]" } else { "" };
+        lines.push(
+            "#${json.get_int(it, "number").unwrap_or(0)} ${json.get_string(it, "title").unwrap_or("")} — ${login_of(it)}${tagged}"
+        );
+    }
+    let what = if (kind == "pulls") { "pull requests" } else { "issues" };
+    if (lines.len() == 0) {
+        return Result.Ok("${repo} has no ${which} ${what}.");
+    }
+    Result.Ok("${which} ${what} of ${repo}:\n${lines.join("\n")}")
+}
+
+// The item as text: its rendered JSON read back (an Obj cannot be read).
+fn item_text(rendered: string) -> string {
+    let it = json.parse(rendered).unwrap_or(json.Json.JNull);
+    var lines: [string] = [];
+    let kind = if (json.member(it, "pull").is_some()) { "Pull request" } else { "Issue" };
+    lines.push(
+        "${kind} #${json.get_int(it, "number").unwrap_or(0)}: ${json.get_string(it, "title").unwrap_or("")}"
+    );
+    lines.push(
+        "State: ${json.get_string(it, "state").unwrap_or("")} · by ${json.get_string(it, "author").unwrap_or("")} · opened ${json.get_string(it, "created").unwrap_or("")}"
+    );
+    var labels: [string] = [];
+    for l in json.get_array(it, "labels").unwrap_or([]) {
+        labels.push(json.as_string(l).unwrap_or(""));
+    }
+    if (labels.len() > 0) {
+        lines.push("Labels: ${labels.join(", ")}");
+    }
+    match (json.member(it, "pull")) {
+        Option.Some(p) => {
+            lines.push(
+                "Branches: ${json.get_string(p, "head").unwrap_or("")} → ${json.get_string(p, "base").unwrap_or("")} · +${json.get_int(p, "additions").unwrap_or(0)} −${json.get_int(p, "deletions").unwrap_or(0)} in ${json.get_int(p, "files").unwrap_or(0)} files"
+            );
+            var checks: [string] = [];
+            for c in json.get_array(p, "checks").unwrap_or([]) {
+                let conclusion = json.get_string(c, "conclusion").unwrap_or("");
+                checks.push(
+                    "${json.get_string(c, "name").unwrap_or("")}: ${if (conclusion == "") { json.get_string(c, "status").unwrap_or("") } else { conclusion }}"
+                );
+            }
+            if (checks.len() > 0) {
+                lines.push("Checks: ${checks.join("; ")}");
+            }
+        },
+        Option.None => { },
+    }
+    lines.push("");
+    lines.push(json.get_string(it, "body").unwrap_or("(no description)"));
+    for c in json.get_array(it, "comments").unwrap_or([]) {
+        lines.push("");
+        lines.push(
+            "— ${json.get_string(c, "author").unwrap_or("")} (${json.get_string(c, "created").unwrap_or("")}):"
+        );
+        lines.push(json.get_string(c, "body").unwrap_or(""));
+    }
+    lines.push("");
+    lines.push(json.get_string(it, "url").unwrap_or(""));
+    lines.join("\n")
+}
+
+// A branch name as a URL path part: `/` and the rest escaped.
+fn url_part(text: string) -> string {
+    var out = "";
+    for ch in text.chars() {
+        let c = to_string(ch);
+        let plain = (c >= "a" && c <= "z")
+            || (c >= "A" && c <= "Z")
+            || (c >= "0" && c <= "9")
+            || c == "-"
+            || c == "_"
+            || c == ".";
+        if (plain) {
+            out = out + c;
+        } else {
+            for b in c.to_bytes() {
+                out = out + "%" + hex2(b);
+            }
+        }
+    }
+    out
+}
+
+fn hex2(b: int) -> string {
+    let digits = "0123456789ABCDEF";
+    digits.substring(b / 16, b / 16 + 1) + digits.substring(b % 16, b % 16 + 1)
+}
+
+// --- jobs ---
+
+fn start_job(st: State, id: json.Json, title: string, work: fn() -> (string, bool)) -> unit {
+    let n = json.as_int(id).unwrap_or(-1);
+    st.running.insert(n, Job { id: id, title: title, started: time.now(), said: 0 });
+    let events = st.events;
+    let _t = spawn(fn() -> unit {
+        let answer = work();
+        send(
+            events,
+            Event {
+                input: Option.None,
+                answer: Option.Some((n, answer.0, answer.1)),
+                out: Option.None,
+                checked: false
+            }
+        );
+    });
+}
+
+fn answered_job(st: State, done: (int, string, bool)) -> unit {
+    match (st.running.get(done.0)) {
+        Option.Some(job) => {
+            st.running.remove(done.0);
+            if (job.said > 0) {
+                tell("ray/progress", "{\"token\": ${quoted("github-${done.0}")}, \"done\": true}");
+            }
+            if (done.2) {
+                reply(job.id, done.1);
+            } else {
+                fail(job.id, done.1);
+            }
+        },
+        Option.None => { },
+    }
+}
+
+fn tell_progress(st: State) -> unit {
+    let now = time.now();
+    for n in st.running.keys() {
+        match (st.running.get(n)) {
+            Option.Some(job) => {
+                let seconds = (now - job.started) / 1000;
+                if (seconds > job.said) {
+                    tell(
+                        "ray/progress",
+                        json.obj()
+                            .field("token", "github-${n}")
+                            .field("request", n)
+                            .field("title", job.title)
+                            .field("message", "${seconds} s")
+                            .field("cancellable", true)
+                            .render()
+                    );
+                    st.running.insert(
+                        n,
+                        Job { id: job.id, title: job.title, started: job.started, said: seconds }
+                    );
+                }
+            },
+            Option.None => { },
+        }
+    }
+}
+
+// --- the wire ---
+
+fn ask(st: State, method: string, params: string, w: Waiting) -> unit {
+    let id = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(id, w);
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": ${quoted(method)}, \"params\": ${params}}"
+    );
+}
+
+fn fail(id: json.Json, message: string) -> unit {
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": 1, \"message\": ${quoted(message)}}}"
+    );
+}
+
+fn note(text: string) -> unit {
+    say(note_text(text));
+}
+
+fn note_text(text: string) -> string {
+    notification("ray/showMessage", json.obj().field("message", text).render())
+}
+
+fn notification(method: string, params: string) -> string {
+    "{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}"
+}
+
+fn out_event(text: string) -> Event {
+    Event { input: Option.None, answer: Option.None, out: Option.Some(text), checked: false }
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn tool_content(said: string) -> string {
+    json.obj()
+        .field("content", json.arr().item(json.obj().field("type", "text").field("text", said)))
+        .render()
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say(notification(method, params));
+}

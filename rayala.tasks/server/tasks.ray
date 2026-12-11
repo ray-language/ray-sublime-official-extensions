@@ -1,0 +1,688 @@
+// The task runner's service: an extension's own program, in raylang, built
+// with `ray build --native` (make example-extension).
+//
+//   the panel tasks.list   the open folder's tasks (ray/treeChildren): the
+//                          Makefile's targets, package.json's scripts (run
+//                          with the package manager whose lock file is
+//                          there), and ray's commands where there is a
+//                          ray.toml. A task clicked runs.
+//   a task running         one at a time, in the open folder, with no shell:
+//                          its lines go to the Output panel as they come, a
+//                          progress item in the status bar stops it, and how
+//                          it ended stays there (clicked: all it wrote, in a
+//                          buffer)
+//
+// Only the loop writes to stdout: the fiber that reads the task hands its
+// bytes to the loop (Event.chunk). No fiber calls a closure made in the
+// function that spawned it (findings #584).
+
+import std/fs;
+import std/io;
+import std/json;
+import std/process;
+import std/time;
+
+struct State {
+    folder: string,
+    next_id: int,
+    waiting: Map<int, string>,
+    events: Channel<Event>,
+    // The task under way.
+    proc: Option<process.Proc>,
+    running: Job,
+    started: int,
+    said: int,
+    stopped: bool,
+    // What it has written that is not yet a whole line.
+    partial: string,
+    // The last task run, all it wrote (its end, when it wrote a lot), and
+    // how each task last ended, by its id.
+    last: Job,
+    output: string,
+    ended: Map<string, string>,
+}
+
+struct Event {
+    input: Option<bytes>,
+    chunk: Option<bytes>,
+    // The task ended: its exit code (-1: by a signal).
+    exit: Option<int>,
+}
+
+// A task: where it comes from ("make", "npm", "ray"), its name, what is
+// said about it, and the program and arguments that run it.
+struct Job {
+    source: string,
+    name: string,
+    detail: string,
+    command: [string],
+}
+
+const SEP: string = "\u{1}";
+
+const MAKEFILES: [string] = ["GNUmakefile", "makefile", "Makefile"];
+
+const OUTPUT_KEPT: int = 2000000;
+
+const LINES_A_TICK: int = 200;
+
+fn no_task() -> Job {
+    Job { source: "", name: "", detail: "", command: [] }
+}
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    let st = State {
+        folder: "",
+        next_id: 1,
+        waiting: Map.new(),
+        events: Channel.new(),
+        proc: Option.None,
+        running: no_task(),
+        started: 0,
+        said: 0,
+        stopped: false,
+        partial: "",
+        last: no_task(),
+        output: "",
+        ended: Map.new()
+    };
+    let events = st.events;
+    let _reader = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            let chunk = io.read(65536);
+            reading = chunk.is_some();
+            send(events, Event { input: chunk, chunk: Option.None, exit: Option.None });
+        }
+    });
+    var running = true;
+    while (running) {
+        let _ready = select_timeout([st.events], 250);
+        var draining = true;
+        var lines = 0;
+        var dropped = 0;
+        while (draining) {
+            match (try_recv(st.events)) {
+                Received.Got(ev) => {
+                    let quiet = ev.chunk.is_some() || ev.exit.is_some();
+                    match (ev.chunk) {
+                        Option.Some(data) => {
+                            for line in wrote(st, data) {
+                                if (lines < LINES_A_TICK) {
+                                    note(line);
+                                    lines = lines + 1;
+                                } else {
+                                    dropped = dropped + 1;
+                                }
+                            }
+                        },
+                        Option.None => { },
+                    }
+                    match (ev.exit) {
+                        Option.Some(code) => task_ended(st, code),
+                        Option.None => { },
+                    }
+                    if (!quiet) {
+                        match (ev.input) {
+                            Option.Some(chunk) => {
+                                buf = buf + chunk;
+                            },
+                            Option.None => {
+                                running = false;
+                            },
+                        }
+                    }
+                },
+                _ => {
+                    draining = false;
+                },
+            }
+        }
+        if (dropped > 0) {
+            note("… ${dropped} more lines (Tasks: Show Last Output has them all)");
+        }
+        tell_progress(st);
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        stop_task(st);
+                        return 0;
+                    }
+                    heard(st, msg, method);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    stop_task(st);
+    0
+}
+
+fn heard(st: State, msg: json.Json, method: string) -> unit {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (st.waiting.get(asked)) {
+            Option.Some(purpose) => {
+                st.waiting.remove(asked);
+                let result = json.member(msg, "result").unwrap_or(json.Json.JNull);
+                if (purpose == "pick" && !json.is_null(result)) {
+                    match (task_with(st, json.get_string(result, "task").unwrap_or(""))) {
+                        Option.Some(t) => run_task(st, t),
+                        Option.None => { },
+                    }
+                }
+            },
+            Option.None => { },
+        }
+        return;
+    }
+    if (method == "initialize") {
+        st.folder = json.get_string(params, "folder").unwrap_or("");
+        reply(id, "{\"capabilities\": {}}");
+    } else if (method == "ray/didSave") {
+        // A Makefile or a package.json saved: its tasks may have changed.
+        let path = json.get_string(params, "path").unwrap_or("");
+        let name = path.split("/")[path.split("/").len() - 1];
+        if (MAKEFILES.contains(name) || name == "package.json" || name == "ray.toml") {
+            refresh();
+        }
+    } else if (method == "ray/runCommand") {
+        reply(id, "null");
+        let command = json.get_string(params, "command").unwrap_or("");
+        let context = json.member(params, "context").unwrap_or(json.Json.JNull);
+        let node = json.get_string(context, "node").unwrap_or("");
+        if (command == "tasks.stop") {
+            if (st.proc.is_none()) {
+                note("no task is running");
+            }
+            stop_task(st);
+        } else if (command == "tasks.output") {
+            show_output(st);
+        } else if (command == "tasks.rerun") {
+            if (st.last.name == "") {
+                note("no task has been run yet");
+            } else {
+                run_task(st, st.last);
+            }
+        } else if (command == "tasks.run_node" && node.starts_with("task${SEP}")) {
+            match (task_with(st, node)) {
+                Option.Some(t) => run_task(st, t),
+                Option.None => note("that task is gone"),
+            }
+        } else if (command == "tasks.run" || command == "tasks.run_node") {
+            let all = tasks_of(st.folder);
+            if (all.len() == 0) {
+                note("the open folder has no Makefile, package.json or ray.toml");
+                return;
+            }
+            var items = json.arr();
+            for t in all {
+                items = items.item(json.obj()
+                    .field("label", t.command.join(" "))
+                    .field("detail", t.detail)
+                    .field("task", id_of(t)));
+            }
+            let request = st.next_id;
+            st.next_id = st.next_id + 1;
+            st.waiting.insert(request, "pick");
+            say(
+                "{\"jsonrpc\": \"2.0\", \"id\": ${request}, \"method\": \"ray/quickPick\", \"params\": ${json.obj().field("title", "Run a task").field("items", items).render()}}"
+            );
+        }
+    } else if (method == "ray/treeChildren") {
+        reply(
+            id,
+            json.obj()
+                .field("nodes", tree_children(st, json.get_string(params, "node").unwrap_or("")))
+                .render()
+        );
+    } else if (method == "ray/cancelProgress") {
+        if (json.get_string(params, "token").unwrap_or("") == "task") {
+            stop_task(st);
+        }
+    } else if (method == "ray/activate" || method == "initialized") {
+        // Nothing until something is asked.
+    } else if (method == "shutdown") {
+        stop_task(st);
+        reply(id, "null");
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}
+
+// --- the tasks there are ---
+
+fn id_of(t: Job) -> string {
+    "task${SEP}${t.source}${SEP}${t.name}"
+}
+
+fn task_with(st: State, id: string) -> Option<Job> {
+    for t in tasks_of(st.folder) {
+        if (id_of(t) == id) {
+            return Option.Some(t);
+        }
+    }
+    Option.None
+}
+
+fn tasks_of(folder: string) -> [Job] {
+    var out: [Job] = [];
+    if (folder == "") {
+        return out;
+    }
+    for name in MAKEFILES {
+        let path = "${folder}/${name}";
+        if (fs.is_file(path)) {
+            for t in make_targets(fs.read_file(path).unwrap_or("")) {
+                out.push(Job { source: "make", name: t.0, detail: t.1, command: ["make", t.0] });
+            }
+            break;
+        }
+    }
+    if (fs.is_file("${folder}/package.json")) {
+        let manager = if (fs.is_file("${folder}/pnpm-lock.yaml")) {
+            "pnpm"
+        } else if (fs.is_file("${folder}/yarn.lock")) {
+            "yarn"
+        } else if (fs.is_file("${folder}/bun.lockb") || fs.is_file("${folder}/bun.lock")) {
+            "bun"
+        } else {
+            "npm"
+        };
+        for s in package_scripts(fs.read_file("${folder}/package.json").unwrap_or("")) {
+            out.push(Job { source: "npm", name: s.0, detail: s.1, command: [manager, "run", s.0] });
+        }
+    }
+    if (fs.is_file("${folder}/ray.toml")) {
+        for pair in [
+            ("check", "type-check without running"),
+            ("run", "run the project"),
+            ("build", "check and compile")
+        ] {
+            out.push(Job { source: "ray", name: pair.0, detail: pair.1, command: ["ray", pair.0] });
+        }
+    }
+    out
+}
+
+// A Makefile's targets, in order, each with what a `## name: text` comment
+// says about it. Pattern rules, special targets (.PHONY) and variable
+// assignments are not targets.
+pub fn make_targets(text: string) -> [(string, string)] {
+    var said: Map<string, string> = Map.new();
+    var names: [string] = [];
+    for raw in text.split("\n") {
+        if (raw.starts_with("## ")) {
+            let rest = raw.substring(3, raw.len());
+            let colon = rest.index_of(":").unwrap_or(-1);
+            if (colon > 0 && !rest.substring(0, colon).contains(" ")) {
+                said.insert(rest.substring(0, colon), rest.substring(colon + 1, rest.len()).trim());
+            }
+            continue;
+        }
+        if (raw == ""
+            || raw.starts_with("\t")
+            || raw.starts_with(" ")
+            || raw.starts_with("#")
+            || raw.starts_with(".")) {
+            continue;
+        }
+        let colon = raw.index_of(":").unwrap_or(-1);
+        if (colon <= 0) {
+            continue;
+        }
+        let head = raw.substring(0, colon);
+        let after = raw.substring(colon + 1, raw.len());
+        if (head.contains("=")
+            || head.contains("%")
+            || head.contains("$")
+            || after.starts_with("=")) {
+            continue;
+        }
+        for name in head.split(" ") {
+            let n = name.trim();
+            if (n != "" && !n.starts_with(".") && !names.contains(n)) {
+                names.push(n);
+            }
+        }
+    }
+    var out: [(string, string)] = [];
+    for n in names {
+        out.push((n, said.get(n).unwrap_or("")));
+    }
+    out
+}
+
+// The scripts of a package.json: name and what it runs, by name.
+pub fn package_scripts(text: string) -> [(string, string)] {
+    var out: [(string, string)] = [];
+    let doc = json.parse(text).unwrap_or(json.Json.JNull);
+    let scripts: Map<string, json.Json> = json.get_object(doc, "scripts").unwrap_or(Map.new());
+    for name in scripts.keys().sort() {
+        match (scripts.get(name)) {
+            Option.Some(v) => out.push((name, json.as_string(v).unwrap_or(""))),
+            Option.None => { },
+        }
+    }
+    out
+}
+
+// --- running one ---
+
+fn run_task(st: State, t: Job) -> unit {
+    if (st.proc.is_some()) {
+        note("${st.running.command.join(" ")} is still running (Tasks: Stop the Running Job)");
+        return;
+    }
+    var args: [string] = [];
+    var i = 1;
+    while (i < t.command.len()) {
+        args.push(t.command[i]);
+        i = i + 1;
+    }
+    let p = match (process.cmd(t.command[0], args).dir(st.folder).merge_output().stream()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => {
+            note("cannot run ${t.command[0]}: ${e}");
+            return;
+        },
+    };
+    st.proc = Option.Some(p);
+    st.running = t;
+    st.last = t;
+    st.started = time.now();
+    st.said = 0;
+    st.stopped = false;
+    st.partial = "";
+    st.output = "";
+    note("▶ ${t.command.join(" ")}");
+    tell(
+        "ray/setStatus",
+        json.obj()
+            .field("text", "● ${t.command.join(" ")}")
+            .field("command", "tasks.output")
+            .render()
+    );
+    refresh();
+    let events = st.events;
+    let _f = spawn(fn() -> unit {
+        var reading = true;
+        while (reading) {
+            match (recv(p.out)) {
+                Option.Some(chunk) => send(
+                    events,
+                    Event { input: Option.None, chunk: Option.Some(chunk), exit: Option.None }
+                ),
+                Option.None => {
+                    reading = false;
+                },
+            }
+        }
+        let code = match (p.wait()) {
+            process.Exit.Code(n) => n,
+            process.Exit.Signal(_s) => -1,
+        };
+        send(events, Event { input: Option.None, chunk: Option.None, exit: Option.Some(code) });
+    });
+}
+
+fn stop_task(st: State) -> unit {
+    match (st.proc) {
+        Option.Some(p) => {
+            st.stopped = true;
+            p.kill(true);
+        },
+        Option.None => { },
+    }
+}
+
+// What the task wrote: kept, and its whole lines given back for the Output
+// panel, without the colour codes a terminal would read.
+fn wrote(st: State, chunk: bytes) -> [string] {
+    let text = strip_ansi(from_utf8(chunk).unwrap_or("").replace("\r\n", "\n").replace("\r", "\n"));
+    st.output = st.output + text;
+    if (st.output.len() > OUTPUT_KEPT) {
+        st.output = st.output.substring(st.output.len() - OUTPUT_KEPT / 2, st.output.len());
+    }
+    let all = st.partial + text;
+    let parts = all.split("\n");
+    var lines: [string] = [];
+    var i = 0;
+    while (i < parts.len() - 1) {
+        if (parts[i].trim() != "") {
+            lines.push(parts[i]);
+        }
+        i = i + 1;
+    }
+    st.partial = parts[parts.len() - 1];
+    lines
+}
+
+// The text without ANSI escape sequences (ESC [ … letter).
+pub fn strip_ansi(text: string) -> string {
+    if (!text.contains("\u{1b}")) {
+        return text;
+    }
+    var out = "";
+    var skipping = false;
+    var first = false;
+    for ch in text.chars() {
+        let c = to_string(ch);
+        if (skipping) {
+            if (first) {
+                first = false;
+                // Only ESC [ starts a sequence with an end to look for.
+                skipping = c == "[";
+            } else if ((c >= "a" && c <= "z") || (c >= "A" && c <= "Z")) {
+                skipping = false;
+            }
+        } else if (c == "\u{1b}") {
+            skipping = true;
+            first = true;
+        } else {
+            out = out + c;
+        }
+    }
+    out
+}
+
+fn task_ended(st: State, code: int) -> unit {
+    let t = st.running;
+    let name = t.command.join(" ");
+    if (st.partial.trim() != "") {
+        note(st.partial);
+    }
+    st.partial = "";
+    st.proc = Option.None;
+    st.running = no_task();
+    if (st.said > 0) {
+        tell("ray/progress", "{\"token\": \"task\", \"done\": true}");
+    }
+    let took = lasted((time.now() - st.started) / 1000);
+    let how = if (st.stopped) {
+        "■ stopped"
+    } else if (code == 0) {
+        "✓ ${took}"
+    } else if (code < 0) {
+        "✗ killed"
+    } else {
+        "✗ exit ${code}"
+    };
+    st.stopped = false;
+    st.ended.insert(id_of(t), how);
+    note("${how} — ${name}");
+    tell(
+        "ray/setStatus",
+        json.obj()
+            .field("text", "${how.substring(0, 1)} ${name}")
+            .field("tooltip", "${how}. Click for all it wrote")
+            .field("command", "tasks.output")
+            .render()
+    );
+    refresh();
+}
+
+pub fn lasted(seconds: int) -> string {
+    if (seconds < 60) { "${seconds} s" } else { "${seconds / 60} min ${seconds % 60} s" }
+}
+
+fn tell_progress(st: State) -> unit {
+    if (st.proc.is_none()) {
+        return;
+    }
+    let seconds = (time.now() - st.started) / 1000;
+    if (seconds > st.said) {
+        st.said = seconds;
+        tell(
+            "ray/progress",
+            json.obj()
+                .field("token", "task")
+                .field("title", st.running.command.join(" "))
+                .field("message", lasted(seconds))
+                .field("cancellable", true)
+                .render()
+        );
+    }
+}
+
+fn show_output(st: State) -> unit {
+    if (st.last.name == "") {
+        note("no task has been run yet");
+        return;
+    }
+    let request = st.next_id;
+    st.next_id = st.next_id + 1;
+    st.waiting.insert(request, "opened");
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${request}, \"method\": \"ray/openDocument\", \"params\": ${json.obj().field("title", "${st.last.command.join(" ")}.log").field("text", st.output).render()}}"
+    );
+}
+
+// --- the panel ---
+
+fn tree_children(st: State, node: string) -> json.Arr {
+    var nodes = json.arr();
+    let all = tasks_of(st.folder);
+    if (node == "") {
+        if (all.len() == 0) {
+            return nodes.item(json.obj()
+                .field("id", "none")
+                .field("label", "No Makefile, package.json or ray.toml here"));
+        }
+        if (st.proc.is_some()) {
+            nodes = nodes.item(json.obj()
+                .field("id", "stop")
+                .field("label", "■ Stop ${st.running.command.join(" ")}")
+                .field("command", "tasks.stop"));
+        }
+        for group in [("make", "Makefile"), ("npm", "package.json"), ("ray", "ray.toml")] {
+            var n = 0;
+            for t in all {
+                if (t.source == group.0) {
+                    n = n + 1;
+                }
+            }
+            if (n > 0) {
+                nodes = nodes.item(json.obj()
+                    .field("id", "group${SEP}${group.0}")
+                    .field("label", group.1)
+                    .field("detail", "${n}")
+                    .field("expandable", true));
+            }
+        }
+    } else if (node.starts_with("group${SEP}")) {
+        let source = node.substring("group${SEP}".len(), node.len());
+        for t in all {
+            if (t.source != source) {
+                continue;
+            }
+            let key = id_of(t);
+            let state = if (st.proc.is_some() && id_of(st.running) == key) {
+                "running…"
+            } else {
+                st.ended.get(key).unwrap_or("")
+            };
+            let detail = if (state == "") {
+                t.detail
+            } else if (t.detail == "") {
+                state
+            } else {
+                "${state} · ${t.detail}"
+            };
+            nodes = nodes.item(json.obj()
+                .field("id", key)
+                .field("label", t.name)
+                .field("detail", detail)
+                .field("command", "tasks.run_node"));
+        }
+    }
+    nodes
+}
+
+fn refresh() -> unit {
+    tell("ray/refreshPanel", json.obj().field("panel", "tasks.list").render());
+}
+
+// --- the wire ---
+
+fn note(text: string) -> unit {
+    tell("ray/showMessage", json.obj().field("message", text).render());
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}
