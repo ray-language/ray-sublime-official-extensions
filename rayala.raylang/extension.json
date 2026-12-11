@@ -1,7 +1,7 @@
 {
     "id": "rayala.raylang",
     "name": "raylang Toolkit",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "icon": "icon.png",
     "description": "What the raylang language server does not do: the project's tests in a panel, run one, a file's or all of them, failures where they happened; the index's packages added and removed; the standard library's documentation in a sheet.",
     "engines": { "ray-sublime": "^0.1.26" },
