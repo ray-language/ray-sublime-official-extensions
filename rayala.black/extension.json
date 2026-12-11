@@ -1,7 +1,8 @@
 {
     "id": "rayala.black",
     "name": "Black",
-    "version": "0.1.0",
+    "version": "0.1.1",
+    "icon": "icon.png",
     "description": "Formats Python with Black.",
     "engines": { "ray-sublime": "^0.1.26" },
     "permissions": ["process"],

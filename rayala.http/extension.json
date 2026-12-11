@@ -1,7 +1,7 @@
 {
     "id": "rayala.http",
     "name": "HTTP Client",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "icon": "icon.png",
     "description": "Send the HTTP requests written in a .http or .rest file and read the response in a buffer: variables, secrets kept in the system keychain, JSON laid out.",
     "engines": { "ray-sublime": "^0.1.26" },

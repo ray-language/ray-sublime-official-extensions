@@ -1,0 +1,33 @@
+{
+    "id": "rayala.todos",
+    "name": "TODOs",
+    "version": "0.2.0",
+    "icon": "icon.png",
+    "description": "An example service in Node: finds TODO and FIXME comments, marks them, and tells the agent about them.",
+    "engines": { "ray-sublime": "^0.1.0" },
+    "activation": ["onCommand:todos.find", "onMention:@todos"],
+    "events": ["save"],
+    "permissions": ["process"],
+    "service": { "command": ["node", "service.js"] },
+    "contributes": {
+        "commands": [
+            { "id": "todos.find", "title": "TODOs: Find in This File", "run": "service" }
+        ],
+        "menus": { "editor_context": ["todos.find"] },
+        "tools": [
+            {
+                "name": "list_todos",
+                "description": "The TODO and FIXME comments of a file of the project, with their line numbers.",
+                "read_only": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string", "description": "The file, relative to the project" } },
+                    "required": ["path"]
+                }
+            }
+        ],
+        "mentions": [
+            { "name": "todos", "note": "the TODOs of the file you are in", "dynamic": true }
+        ]
+    }
+}

@@ -1,0 +1,234 @@
+// Word Count's service: an extension's own program (PLAN.md 9.4, F2), in
+// raylang, built with `ray build --native` (make example-extension).
+//
+// It speaks the editor's service protocol — JSON-RPC over stdio with
+// Content-Length framing — and does three things with one ability, counting
+// the words of a file as the reader sees it:
+//
+//   the command wordcount.count   counts the file it was run on and says so in
+//                                 the status bar
+//   the save event                counts again, so the bar stays true
+//   the tool count_words          answers the agent
+//
+// It never reads the disk itself: it asks the editor (ray/readFile), which
+// answers with the buffer when the file is open — the words the reader sees,
+// not the ones last saved.
+
+import std/io;
+import std/json;
+
+// A question this service asked the editor, and what the answer is for:
+// "status" to put the count in the bar, and the request to answer when there
+// is one (a command, a tool call).
+struct Waiting {
+    purpose: string,
+    path: string,
+    reply_to: json.Json,
+}
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    var next_id = 1;
+    var waiting: Map<int, Waiting> = Map.new();
+    var running = true;
+    while (running) {
+        match (io.read(65536)) {
+            Option.Some(chunk) => {
+                buf = buf + chunk;
+            },
+            Option.None => {
+                running = false;
+            },
+        }
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    let msg = json.parse(body).unwrap_or(json.Json.JNull);
+                    let method = json.get_string(msg, "method").unwrap_or("");
+                    if (method == "exit") {
+                        return 0;
+                    }
+                    next_id = heard(msg, method, next_id, waiting);
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+// One message from the editor. Returns the next id to ask with.
+fn heard(msg: json.Json, method: string, next_id: int, waiting: Map<int, Waiting>) -> int {
+    let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "") {
+        // The editor's answer to something asked of it.
+        let asked = json.get_int(msg, "id").unwrap_or(-1);
+        match (get(waiting, asked)) {
+            Option.Some(w) => {
+                let _gone = waiting.remove(asked);
+                answered(w, msg);
+            },
+            Option.None => { },
+        }
+        return next_id;
+    }
+    if (method == "initialize") {
+        reply(id, "{\"capabilities\": {}}");
+    } else if (method == "ray/runCommand") {
+        let path = json.get_string(json.member(params, "context").unwrap_or(json.Json.JNull), "path")
+            .unwrap_or("");
+        if (path == "") {
+            fail(id, "Word Count needs a file: run it from one");
+            return next_id;
+        }
+        return ask_for(
+            next_id,
+            path,
+            Waiting { purpose: "status", path: path, reply_to: id },
+            waiting
+        );
+    } else if (method == "ray/didSave") {
+        let path = json.get_string(params, "path").unwrap_or("");
+        return ask_for(
+            next_id,
+            path,
+            Waiting { purpose: "status", path: path, reply_to: json.Json.JNull },
+            waiting
+        );
+    } else if (method == "ray/callTool") {
+        let arguments = json.member(params, "arguments").unwrap_or(json.Json.JNull);
+        let path = json.get_string(arguments, "path").unwrap_or("");
+        return ask_for(
+            next_id,
+            path,
+            Waiting { purpose: "tool", path: path, reply_to: id },
+            waiting
+        );
+    } else if (method == "shutdown") {
+        reply(id, "null");
+    } else if (!json.is_null(id)) {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+    next_id
+}
+
+fn ask_for(next_id: int, path: string, w: Waiting, waiting: Map<int, Waiting>) -> int {
+    waiting.insert(next_id, w);
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${next_id}, \"method\": \"ray/readFile\", \"params\": {\"path\": ${quoted(path)}}}"
+    );
+    next_id + 1
+}
+
+// The file's text is in: count it, and do with the count what it was for.
+fn answered(w: Waiting, msg: json.Json) -> unit {
+    match (json.member(msg, "error")) {
+        Option.Some(err) => {
+            let why = json.get_string(err, "message").unwrap_or("the file could not be read");
+            if (!json.is_null(w.reply_to)) {
+                fail(w.reply_to, why);
+            }
+            return;
+        },
+        Option.None => { },
+    }
+    let text = json.get_string(json.member(msg, "result").unwrap_or(json.Json.JNull), "text")
+        .unwrap_or("");
+    let n = count_words(text);
+    let said = if (n == 1) { "1 word" } else { "${n} words" };
+    if (w.purpose == "status") {
+        tell(
+            "ray/setStatus",
+            "{\"text\": ${quoted(said)}, \"tooltip\": ${quoted("In ${last_part(w.path)}")}}"
+        );
+        if (!json.is_null(w.reply_to)) {
+            reply(w.reply_to, "null");
+        }
+    } else {
+        reply(
+            w.reply_to,
+            "{\"content\": [{\"type\": \"text\", \"text\": ${quoted("${said} in ${w.path}")}}]}"
+        );
+    }
+}
+
+pub fn count_words(text: string) -> int {
+    var n = 0;
+    var inside = false;
+    for c in text.chars() {
+        let space = c == ' ' || c == '\n' || c == '\t' || c == '\r';
+        if (space) {
+            inside = false;
+        } else if (!inside) {
+            inside = true;
+            n = n + 1;
+        }
+    }
+    n
+}
+
+fn last_part(path: string) -> string {
+    let parts = path.split("/");
+    parts[parts.len() - 1]
+}
+
+fn quoted(text: string) -> string {
+    json.stringify(json.Json.JStr(text))
+}
+
+// --- the wire ---
+
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = from_utf8(buf.sub_bytes(0, end)).unwrap_or("");
+    var length = -1;
+    for line in head.split("\r\n") {
+        if (line.to_lower().starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn fail(id: json.Json, message: string) -> unit {
+    say(
+        "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": 1, \"message\": ${quoted(message)}}}"
+    );
+}
+
+fn tell(method: string, params: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"method\": ${quoted(method)}, \"params\": ${params}}");
+}

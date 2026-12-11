@@ -26,6 +26,8 @@ Extensions… → *Browse*, which reads the
 | [`rayala.spell`](rayala.spell/) | Beside the editor's own spelling checker, in prose files: the words of a word list offered as they are typed, and the ones close to a word that is not in it on hover | `server/spell.ray`, raylang, std only |
 | [`rayala.sqlite`](rayala.sqlite/) | Browse and query SQLite databases: a schema panel in the explorer, table sheets paged and sorted by the service, query sheets, a chart in a web sheet, read-only tools for the agent and a dynamic `@sqlite` | `server/sqlite.ray`, raylang with the `db` package (`server/ray.toml`) |
 
+The small extensions to learn from are in [`examples/`](examples/).
+
 ## How they are built and published
 
 A service written in raylang (`server/*.ray`) is built for the six platforms

@@ -11,7 +11,8 @@
 #
 #     git tag rayala.sql-0.1.0 && git push origin rayala.sql-0.1.0
 #         builds rayala.sql and releases it as rayala.sql-0.1.0 (the tag
-#         must be the id and the version extension.json says)
+#         must be the id and the version extension.json says); its zips,
+#         icon, README and .screenshots/*.png go in the release
 #     gh workflow run build.yml -f extension=rayala.sql
 #         builds it and keeps the zips as the run's artifacts, no release
 
@@ -234,6 +235,11 @@ jobs:
           files=(dist/*.zip)
           for f in icon.png README.md; do
             if [ -f "$EXT/$f" ]; then files+=("$EXT/$f"); fi
+          done
+          # Its screenshots, which the zips leave out (a dot folder), named
+          # as the index entry will name them.
+          for f in "$EXT"/.screenshots/*.png; do
+            if [ -f "$f" ]; then cp "$f" "dist/screenshot-$(basename "$f")"; files+=("dist/screenshot-$(basename "$f")"); fi
           done
           gh release create "$GITHUB_REF_NAME" "${files[@]}" --title "$id $version" \
             --notes "Built from $EXT by the build workflow. Installed from the editor's extension index."

@@ -1,0 +1,91 @@
+// A tool for the agent, over the Model Context Protocol: JSON-RPC over stdio,
+// one message per line. It offers one tool, `greet`, which only reads — it
+// says hello. The editor still asks before the agent uses it, as it does for
+// every extension's tool.
+//
+// Built with `ray build --native`; the editor starts it with the window.
+
+import std/io;
+import std/json;
+
+fn main() -> int {
+    var pending = "";
+    var running = true;
+    while (running) {
+        match (io.read(65536)) {
+            Option.Some(chunk) => {
+                pending = pending + from_utf8(chunk).unwrap_or("");
+            },
+            Option.None => {
+                running = false;
+            },
+        }
+        var cut = pending.index_of("\n");
+        while (cut.is_some()) {
+            let at = cut.unwrap_or(0);
+            let line = pending.substring(0, at).trim();
+            pending = pending.substring(at + 1, pending.len());
+            if (line != "") {
+                answer(line);
+            }
+            cut = pending.index_of("\n");
+        }
+    }
+    0
+}
+
+fn say(message: string) -> unit {
+    let _w = io.write(message + "\n");
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+fn answer(line: string) -> unit {
+    let msg = match (json.parse(line)) {
+        Result.Ok(v) => v,
+        Result.Err(_e) => {
+            return;
+        },
+    };
+    let method = json.get_string(msg, "method").unwrap_or("");
+    // A notification (no id) is not answered.
+    let id = match (json.member(msg, "id")) {
+        Option.Some(v) => v,
+        Option.None => {
+            return;
+        },
+    };
+    if (method == "initialize") {
+        reply(
+            id,
+            "{\"protocolVersion\": \"2025-06-18\", \"capabilities\": {\"tools\": {}}, \"serverInfo\": {\"name\": \"hello-mcp\", \"version\": \"0.1.0\"}, \"instructions\": \"Use greet to say hello to someone by name.\"}"
+        );
+    } else if (method == "tools/list") {
+        reply(
+            id,
+            "{\"tools\": [{\"name\": \"greet\", \"description\": \"Says hello to someone by name.\", \"inputSchema\": {\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\", \"description\": \"Who to greet\"}}, \"required\": [\"name\"]}, \"annotations\": {\"readOnlyHint\": true}}]}"
+        );
+    } else if (method == "resources/list") {
+        reply(id, "{\"resources\": []}");
+    } else if (method == "tools/call") {
+        let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+        let arguments = json.member(params, "arguments").unwrap_or(json.Json.JNull);
+        let name = json.get_string(arguments, "name").unwrap_or("").trim();
+        let text = if (name == "") { "Hello!" } else { "Hello, ${name}!" };
+        reply(
+            id,
+            json.obj()
+                .field("content", json.arr().item(json.obj().field("type", "text").field("text", text)))
+                .render()
+        );
+    } else if (method == "ping") {
+        reply(id, "{}");
+    } else {
+        say(
+            "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+        );
+    }
+}

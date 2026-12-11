@@ -1,0 +1,17 @@
+%YAML 1.2
+---
+# The Hello language: one greeting a line, "greet <name>" or "wave <name>",
+# and comments from "#" to the end of the line.
+name: Hello
+file_extensions: [hello]
+scope: source.hello
+
+contexts:
+  main:
+    - match: '#.*$'
+      scope: comment.line.number-sign.hello
+    - match: '^\s*(greet|wave)\b'
+      captures:
+        1: keyword.other.hello
+    - match: '\b[A-Z][A-Za-z]*\b'
+      scope: entity.name.hello

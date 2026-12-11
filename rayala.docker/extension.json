@@ -1,7 +1,7 @@
 {
     "id": "rayala.docker",
     "name": "Docker",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "icon": "icon.png",
     "description": "The machine's containers and images in a panel: start, stop and restart a container, read its logs in a buffer or follow them in the Output panel, inspect it, remove it.",
     "engines": { "ray-sublime": "^0.1.26" },

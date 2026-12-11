@@ -1,7 +1,7 @@
 {
     "id": "rayala.mdpreview",
     "name": "Markdown Preview+",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "icon": "icon.png",
     "description": "A Markdown file drawn beside its text as you type, with Mermaid diagrams and KaTeX formulas. The engines are not in the editor: each is downloaded once, when a document first needs it, and checked.",
     "engines": { "ray-sublime": "^0.1.26" },

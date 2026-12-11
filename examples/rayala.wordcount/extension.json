@@ -1,0 +1,39 @@
+{
+    "id": "rayala.wordcount",
+    "name": "Word Count",
+    "version": "0.1.0",
+    "description": "An example service in raylang: counts the words of a file, on demand, on every save, and for the agent.",
+    "engines": { "ray-sublime": "^0.1.0" },
+    "activation": ["onCommand:wordcount.count"],
+    "events": ["save"],
+    "permissions": ["process"],
+    "service": {
+        "command": {
+            "macos-aarch64": ["bin/macos-aarch64/wordcount"],
+            "macos-x86_64": ["bin/macos-x86_64/wordcount"],
+            "linux-x86_64": ["bin/linux-x86_64/wordcount"],
+            "linux-aarch64": ["bin/linux-aarch64/wordcount"],
+            "windows-x86_64": ["bin/windows-x86_64/wordcount.exe"],
+            "windows-aarch64": ["bin/windows-aarch64/wordcount.exe"]
+        },
+        "dev": ["ray", "run", "server/wordcount.ray"]
+    },
+    "contributes": {
+        "commands": [
+            { "id": "wordcount.count", "title": "Word Count: Count", "run": "service" }
+        ],
+        "menus": { "tab_context": ["wordcount.count"] },
+        "tools": [
+            {
+                "name": "count_words",
+                "description": "How many words a file of the project has, as the reader sees it (unsaved changes included).",
+                "read_only": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string", "description": "The file, relative to the project" } },
+                    "required": ["path"]
+                }
+            }
+        ]
+    }
+}

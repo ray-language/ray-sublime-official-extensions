@@ -1,7 +1,8 @@
 {
     "id": "rayala.prettier",
     "name": "Prettier",
-    "version": "0.1.0",
+    "version": "0.1.1",
+    "icon": "icon.png",
     "description": "Formats JavaScript, TypeScript, CSS, HTML, JSON, YAML, Markdown and GraphQL with Prettier, the project's own when it has one.",
     "engines": { "ray-sublime": "^0.1.26" },
     "permissions": ["process"],

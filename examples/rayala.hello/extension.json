@@ -1,0 +1,54 @@
+{
+    "id": "rayala.hello",
+    "name": "Hello",
+    "version": "0.2.0",
+    "icon": "icon.png",
+    "description": "An example extension: the Hello language, its language server, and a greeting tool for the agent.",
+    "engines": { "ray-sublime": "^0.1.0" },
+    "activation": ["onLanguage:hello", "onMention:@hello-guide"],
+    "permissions": ["process"],
+    "contributes": {
+        "lsp": [
+            {
+                "id": "hello",
+                "extensions": ["hello"],
+                "command": {
+                    "macos-aarch64": ["bin/macos-aarch64/hello-ls"],
+                    "macos-x86_64": ["bin/macos-x86_64/hello-ls"],
+                    "linux-x86_64": ["bin/linux-x86_64/hello-ls"],
+                    "linux-aarch64": ["bin/linux-aarch64/hello-ls"],
+                    "windows-x86_64": ["bin/windows-x86_64/hello-ls.exe"],
+                    "windows-aarch64": ["bin/windows-aarch64/hello-ls.exe"]
+                },
+                "markers": ["hello.toml"]
+            }
+        ],
+        "mcp": [
+            {
+                "id": "hello",
+                "command": {
+                    "macos-aarch64": ["bin/macos-aarch64/hello-mcp"],
+                    "macos-x86_64": ["bin/macos-x86_64/hello-mcp"],
+                    "linux-x86_64": ["bin/linux-x86_64/hello-mcp"],
+                    "linux-aarch64": ["bin/linux-aarch64/hello-mcp"],
+                    "windows-x86_64": ["bin/windows-x86_64/hello-mcp.exe"],
+                    "windows-aarch64": ["bin/windows-aarch64/hello-mcp.exe"]
+                }
+            }
+        ],
+        "settings": {
+            "hello.greeting": {
+                "type": "string",
+                "default": "Hello",
+                "title": "Greeting",
+                "description": "The word the greeting tool starts with."
+            }
+        },
+        "mentions": [
+            { "name": "hello-guide", "note": "how the Hello language is written", "file": "docs/guide.md" }
+        ],
+        "commands": [
+            { "id": "hello.side_by_side", "title": "Hello: Two Columns", "action": "set_layout", "arg": "columns-2" }
+        ]
+    }
+}

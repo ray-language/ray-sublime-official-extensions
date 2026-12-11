@@ -7,7 +7,8 @@ so the entry names exactly what was published.
 <id> is a folder of this repository, released as <id>-<version> (the
 version its extension.json says) by the build workflow. The entry goes to
 <index clone>/extensions/<id>.json, with that version first and the ones the
-entry already had after it; then, in the index clone,
+entry already had after it, and the release's screenshots (screenshot-*.png,
+captioned by <id>/.screenshots/captions.json); then, in the index clone,
 `python3 tools/build_index.py` and a pull request. Needs `gh`, signed in.
 """
 import datetime
@@ -79,7 +80,21 @@ def main():
             entry["icon"] = asset("icon.png")
         elif "icon" in old:
             entry["icon"] = old["icon"]
-        if "screenshots" in old:
+        # The release's screenshots, in the order and with the captions
+        # <id>/.screenshots/captions.json gives ({"file.png": "caption"});
+        # the entry's own when the release has none.
+        captions_file = os.path.join(here, ident, ".screenshots", "captions.json")
+        captions = json.load(open(captions_file)) if os.path.exists(captions_file) else {}
+        shots = []
+        for name in list(captions) + sorted(n[len("screenshot-"):] for n in names if n.startswith("screenshot-")):
+            if "screenshot-" + name in names and all(s["url"] != base + "screenshot-" + name for s in shots):
+                shot = asset("screenshot-" + name)
+                if captions.get(name):
+                    shot["caption"] = captions[name]
+                shots.append(shot)
+        if shots:
+            entry["screenshots"] = shots[:5]
+        elif "screenshots" in old:
             entry["screenshots"] = old["screenshots"]
         if "README.md" in names:
             entry["readme"] = asset("README.md")

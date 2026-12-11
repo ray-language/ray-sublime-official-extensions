@@ -1,0 +1,205 @@
+// The Hello language's server: the Language Server Protocol over stdio, with
+// Content-Length framing, doing the three things a small language needs —
+// saying what is wrong (a line whose verb is not greet or wave), offering the
+// verbs, and saying what one does.
+//
+// Built with `ray build --native`; the editor starts it for .hello files.
+
+import std/io;
+import std/json;
+
+const VERBS: [string] = ["greet", "wave"];
+
+fn main() -> int {
+    let nothing: [int] = [];
+    var buf = bytes_of(nothing);
+    // The text of each open document, by URI: a full sync (textDocumentSync 1)
+    // sends the whole of it with every change.
+    var docs: Map<string, string> = Map.new();
+    var running = true;
+    while (running) {
+        match (io.read(65536)) {
+            Option.Some(chunk) => {
+                buf = buf + chunk;
+            },
+            Option.None => {
+                running = false;
+            },
+        }
+        var parsing = true;
+        while (parsing) {
+            let taken = take_message(buf);
+            buf = taken.1;
+            match (taken.0) {
+                Option.Some(body) => {
+                    if (!answer(body, docs)) {
+                        return 0;
+                    }
+                },
+                Option.None => {
+                    parsing = false;
+                },
+            }
+        }
+    }
+    0
+}
+
+// One framed message out of `buf`, and what is left of it.
+fn take_message(buf: bytes) -> (Option<string>, bytes) {
+    let none: Option<string> = Option.None;
+    let end = match (buf.index_of(bytes_of([13, 10, 13, 10]))) {
+        Option.Some(v) => v,
+        Option.None => {
+            return (none, buf);
+        },
+    };
+    let head = match (from_utf8(buf.sub_bytes(0, end))) {
+        Result.Ok(v) => v,
+        Result.Err(_e) => "",
+    };
+    var length = -1;
+    for line in head.split("\r\n") {
+        let lower = line.to_lower();
+        if (lower.starts_with("content-length:")) {
+            length = parse_int(line.substring("content-length:".len(), line.len()).trim()).unwrap_or(
+                -1
+            );
+        }
+    }
+    let start = end + 4;
+    if (length < 0 || buf.len() < start + length) {
+        return (none, buf);
+    }
+    let body = from_utf8(buf.sub_bytes(start, start + length)).unwrap_or("");
+    (Option.Some(body), buf.sub_bytes(start + length, buf.len()))
+}
+
+fn say(message: string) -> unit {
+    let body = message.to_bytes();
+    let _h = io.write("Content-Length: ${body.len()}\r\n\r\n");
+    let _b = io.write_bytes(body);
+    let _f = io.flush();
+}
+
+fn reply(id: json.Json, result: string) -> unit {
+    say("{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(id)}, \"result\": ${result}}");
+}
+
+// Answers one message. False once the editor says it is done with us.
+fn answer(body: string, docs: Map<string, string>) -> bool {
+    let msg = match (json.parse(body)) {
+        Result.Ok(v) => v,
+        Result.Err(_e) => {
+            return true;
+        },
+    };
+    let method = json.get_string(msg, "method").unwrap_or("");
+    let id = json.member(msg, "id");
+    let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    if (method == "initialize") {
+        reply(
+            id.unwrap_or(json.Json.JNull),
+            "{\"capabilities\": {\"textDocumentSync\": 1, \"completionProvider\": {}, \"hoverProvider\": true}, \"serverInfo\": {\"name\": \"hello-ls\"}}"
+        );
+    } else if (method == "textDocument/didOpen" || method == "textDocument/didChange") {
+        let doc = json.member(params, "textDocument").unwrap_or(json.Json.JNull);
+        let uri = json.get_string(doc, "uri").unwrap_or("");
+        var text = json.get_string(doc, "text").unwrap_or("");
+        match (json.get_array(params, "contentChanges")) {
+            Option.Some(changes) => {
+                if (changes.len() > 0) {
+                    text = json.get_string(changes[changes.len() - 1], "text").unwrap_or(text);
+                }
+            },
+            Option.None => { },
+        }
+        docs.insert(uri, text);
+        publish(uri, text);
+    } else if (method == "textDocument/didClose") {
+        let doc = json.member(params, "textDocument").unwrap_or(json.Json.JNull);
+        let _gone = docs.remove(json.get_string(doc, "uri").unwrap_or(""));
+    } else if (method == "textDocument/completion") {
+        var items = json.arr();
+        for verb in VERBS {
+            items = items.item(json.obj()
+                .field("label", verb)
+                .field("kind", 14)
+                .field("detail", about(verb)));
+        }
+        reply(id.unwrap_or(json.Json.JNull), items.render_arr());
+    } else if (method == "textDocument/hover") {
+        let doc = json.member(params, "textDocument").unwrap_or(json.Json.JNull);
+        let uri = json.get_string(doc, "uri").unwrap_or("");
+        let pos = json.member(params, "position").unwrap_or(json.Json.JNull);
+        let line = json.get_int(pos, "line").unwrap_or(0);
+        let word = first_word(line_at(docs.get_or(uri, ""), line));
+        let said = if (VERBS.contains(word)) { about(word) } else { "" };
+        if (said == "") {
+            reply(id.unwrap_or(json.Json.JNull), "null");
+        } else {
+            reply(
+                id.unwrap_or(json.Json.JNull),
+                json.obj()
+                    .field("contents", json.obj().field("kind", "markdown").field("value", "**${word}** — ${said}"))
+                    .render()
+            );
+        }
+    } else if (method == "shutdown") {
+        reply(id.unwrap_or(json.Json.JNull), "null");
+    } else if (method == "exit") {
+        return false;
+    } else {
+        match (id) {
+            Option.Some(v) => say(
+                "{\"jsonrpc\": \"2.0\", \"id\": ${json.stringify(v)}, \"error\": {\"code\": -32601, \"message\": \"not supported: ${method}\"}}"
+            ),
+            Option.None => { },
+        }
+    }
+    true
+}
+
+fn about(verb: string) -> string {
+    if (verb == "greet") { "says hello to the name after it" } else { "waves at the name after it" }
+}
+
+fn line_at(text: string, n: int) -> string {
+    let lines = text.split("\n");
+    if (n < 0 || n >= lines.len()) { "" } else { lines[n] }
+}
+
+fn first_word(line: string) -> string {
+    let t = line.trim();
+    match (t.index_of(" ")) {
+        Option.Some(i) => t.substring(0, i),
+        Option.None => t,
+    }
+}
+
+// What is wrong with the document, as diagnostics: every line that is not
+// blank, not a comment, and does not start with a verb.
+fn publish(uri: string, text: string) -> unit {
+    var found = json.arr();
+    var n = 0;
+    for line in text.split("\n") {
+        let t = line.trim();
+        if (t != "" && !t.starts_with("#")) {
+            let verb = first_word(t);
+            if (!VERBS.contains(verb)) {
+                let from = line.index_of(verb).unwrap_or(0);
+                found = found.item(json.obj()
+                    .field("range", json.obj()
+                    .field("start", json.obj().field("line", n).field("character", from))
+                    .field("end", json.obj().field("line", n).field("character", from + verb.len())))
+                    .field("severity", 1)
+                    .field("source", "hello")
+                    .field("message", "'${verb}' is not a verb: greet or wave"));
+            }
+        }
+        n = n + 1;
+    }
+    say(
+        "{\"jsonrpc\": \"2.0\", \"method\": \"textDocument/publishDiagnostics\", \"params\": {\"uri\": ${json.stringify(json.Json.JStr(uri))}, \"diagnostics\": ${found.render_arr()}}}"
+    );
+}
