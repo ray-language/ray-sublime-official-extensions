@@ -1,7 +1,7 @@
 {
     "id": "rayala.csv",
     "name": "CSV Viewer",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "icon": "icon.png",
     "description": "A CSV or TSV file as a table, beside its text: sorted by a column, paged, and filtered by what you write over it.",
     "engines": { "ray-sublime": "^0.1.26" },

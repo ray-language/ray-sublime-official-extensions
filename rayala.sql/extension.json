@@ -1,7 +1,7 @@
 {
     "id": "rayala.sql",
     "name": "PostgreSQL & MySQL",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "icon": "icon.png",
     "description": "Browse and query PostgreSQL and MySQL databases: a schema panel, query sheets paged and sorted by the server, read-only by default, and the schema and read-only queries for the agent. Passwords are kept in the system keychain.",
     "engines": { "ray-sublime": "^0.1.26" },

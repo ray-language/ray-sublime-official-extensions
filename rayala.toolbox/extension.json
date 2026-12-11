@@ -1,7 +1,7 @@
 {
     "id": "rayala.toolbox",
     "name": "Color & Regex Tools",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "icon": "icon.png",
     "description": "A color under the pointer shown and written as hex, rgb() and hsl(), and converted at the caret; a panel where a regular expression is tried against the selection or the file, its matches marked in the editor.",
     "engines": { "ray-sublime": "^0.1.26" },

@@ -1,7 +1,7 @@
 {
     "id": "rayala.github",
     "name": "GitHub",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "icon": "icon.png",
     "description": "The open folder's GitHub repository: its pull requests and issues in a panel, each one in a sheet with its comments and checks, the current branch's checks in the status bar, and the same for the agent.",
     "engines": { "ray-sublime": "^0.1.26" },

@@ -1,7 +1,7 @@
 {
     "id": "rayala.lint",
     "name": "Linters: ShellCheck & Ruff",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "icon": "icon.png",
     "description": "Shell scripts checked by ShellCheck and Python files by Ruff as you type: what they find is underlined and listed with the file's problems. Ruff's safe fixes applied on command. The linters themselves are yours to install.",
     "engines": { "ray-sublime": "^0.1.26" },

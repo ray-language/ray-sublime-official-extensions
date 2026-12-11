@@ -1,7 +1,7 @@
 {
     "id": "rayala.redis",
     "name": "Redis Inspector",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "icon": "icon.png",
     "description": "Browse Redis: connections kept in the keychain, the keys in a panel grouped by prefix, a key's value as a table, a console for commands (read-only by default), and reading tools for the agent.",
     "engines": { "ray-sublime": "^0.1.26" },

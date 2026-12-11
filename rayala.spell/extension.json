@@ -1,7 +1,7 @@
 {
     "id": "rayala.spell",
     "name": "Spell Check: Words",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "icon": "icon.png",
     "description": "Beside the editor's own spelling checker, in prose files: the words of a word list offered as you type, and for a word that is not in it, the ones close to it on hover.",
     "engines": { "ray-sublime": "^0.1.26" },

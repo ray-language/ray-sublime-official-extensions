@@ -1,7 +1,7 @@
 {
     "id": "rayala.tasks",
     "name": "Task Runner",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "icon": "icon.png",
     "description": "The project's tasks in a panel: the Makefile's targets, package.json's scripts and ray's own commands. Run one, watch it in the Output panel, stop it from the status bar.",
     "engines": { "ray-sublime": "^0.1.26" },

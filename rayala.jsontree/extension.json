@@ -1,7 +1,7 @@
 {
     "id": "rayala.jsontree",
     "name": "JSON / YAML Explorer",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "icon": "icon.png",
     "description": "The JSON or YAML document the caret is in as a tree; a node clicked goes to it. The path of a key (servers[2].host) on hover and, for the caret, in the status bar, to copy.",
     "engines": { "ray-sublime": "^0.1.26" },

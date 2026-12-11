@@ -1,7 +1,7 @@
 {
     "id": "rayala.sqlite",
     "name": "SQLite",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "icon": "icon.png",
     "description": "An example service in raylang: opens the project's SQLite databases in a table sheet, runs read-only queries, and gives the agent their schema.",
     "engines": { "ray-sublime": "^0.1.0" },
