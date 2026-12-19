@@ -1,7 +1,7 @@
 {
     "id": "rayala.github",
     "name": "GitHub",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "icon": "icon.png",
     "description": "The open folder's GitHub repository, for the day's small things and a click away from the rest: the current branch's pull request and checks, your pull requests, the reviews asked of you and your issues, links to open or copy, a pull request checked out, a file's or lines' permalink, and the same for the agent.",
     "engines": { "ray-sublime": "^0.1.34" },
