@@ -1,15 +1,19 @@
 {
     "id": "rayala.docker",
     "name": "Docker",
-    "version": "0.1.2",
+    "version": "0.1.3",
     "icon": "icon.png",
-    "description": "The machine's containers and images in a panel: start, stop and restart a container, read its logs in a buffer or follow them in the Output panel, inspect it, remove it.",
-    "engines": { "ray-sublime": "^0.1.26" },
+    "description": "The machine's containers, Compose projects, images, volumes and networks in a panel: start, stop and restart them, open a shell in a container, run an image, read or follow the logs, inspect, pull, remove and clean up.",
+    "engines": { "ray-sublime": "^0.1.34" },
     "activation": [
         "onPanel:docker.items",
         "onCommand:docker.container",
         "onCommand:docker.image",
-        "onCommand:docker.refresh"
+        "onCommand:docker.refresh",
+        "onCommand:docker.volume",
+        "onCommand:docker.network",
+        "onCommand:docker.pull",
+        "onCommand:docker.prune"
     ],
     "events": ["settings"],
     "permissions": ["process"],
@@ -25,10 +29,14 @@
         "dev": ["ray", "run", "server/docker.ray"]
     },
     "contributes": {
-        "panels": [{ "id": "docker.items", "title": "Docker", "kind": "tree" }],
+        "panels": [{ "id": "docker.items", "title": "Docker", "kind": "tree", "activity": { "title": "Docker", "icon": "media/activity.svg" } }],
         "commands": [
             { "id": "docker.container", "title": "Docker: Containers…", "run": "service" },
             { "id": "docker.image", "title": "Docker: Images…", "run": "service" },
+            { "id": "docker.volume", "title": "Docker: Volumes…", "run": "service" },
+            { "id": "docker.network", "title": "Docker: Networks…", "run": "service" },
+            { "id": "docker.pull", "title": "Docker: Pull an Image…", "run": "service" },
+            { "id": "docker.prune", "title": "Docker: Remove What Is Unused…", "run": "service" },
             { "id": "docker.refresh", "title": "Docker: Refresh", "run": "service" },
             { "id": "docker.stop_logs", "title": "Docker: Stop Following the Logs", "run": "service" }
         ],

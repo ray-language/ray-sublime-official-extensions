@@ -1,20 +1,26 @@
 {
     "id": "rayala.github",
     "name": "GitHub",
-    "version": "0.1.2",
+    "version": "0.2.0",
     "icon": "icon.png",
-    "description": "The open folder's GitHub repository: its pull requests and issues in a panel, each one in a sheet with its comments and checks, the current branch's checks in the status bar, and the same for the agent.",
-    "engines": { "ray-sublime": "^0.1.26" },
+    "description": "The open folder's GitHub repository, for the day's small things and a click away from the rest: the current branch's pull request and checks, your pull requests, the reviews asked of you and your issues, links to open or copy, a pull request checked out, a file's or lines' permalink, and the same for the agent.",
+    "engines": { "ray-sublime": "^0.1.34" },
     "activation": [
         "onFolder:.git",
         "onCommand:github.sign_in",
         "onCommand:github.open_number",
+        "onCommand:github.open_repo",
+        "onCommand:github.branch_pr",
+        "onCommand:github.create_pr",
+        "onCommand:github.new_issue",
+        "onCommand:github.open_file",
+        "onCommand:github.copy_permalink",
         "onPanel:github.items",
-        "onSheet:github.item",
         "onTool:github_list",
         "onTool:github_item"
     ],
     "permissions": ["process", "network", "files"],
+    "events": ["focus", "settings"],
     "service": {
         "command": {
             "macos-aarch64": ["bin/macos-aarch64/github"],
@@ -27,18 +33,32 @@
         "dev": ["ray", "run", "server/github.ray"]
     },
     "contributes": {
-        "sheets": [
-            { "id": "github.item", "title": "GitHub", "kind": "web", "html": "ui/item.html" }
-        ],
-        "panels": [{ "id": "github.items", "title": "GitHub", "kind": "tree" }],
+        "panels": [{ "id": "github.items", "title": "GitHub", "kind": "tree", "activity": { "title": "GitHub", "icon": "media/activity.svg" } }],
         "commands": [
-            { "id": "github.sign_in", "title": "GitHub: Sign In with a Token…", "run": "service" },
-            { "id": "github.sign_out", "title": "GitHub: Sign Out", "run": "service" },
-            { "id": "github.refresh", "title": "GitHub: Refresh", "run": "service" },
+            { "id": "github.open_repo", "title": "GitHub: Open Repository on GitHub", "run": "service" },
+            { "id": "github.branch_pr", "title": "GitHub: Open This Branch's Pull Request", "run": "service" },
+            { "id": "github.create_pr", "title": "GitHub: Create a Pull Request on GitHub", "run": "service" },
+            { "id": "github.new_issue", "title": "GitHub: New Issue on GitHub", "run": "service" },
+            { "id": "github.open_file", "title": "GitHub: Open File on GitHub", "run": "service" },
+            { "id": "github.copy_permalink", "title": "GitHub: Copy Permalink", "run": "service" },
             { "id": "github.open_number", "title": "GitHub: Open Issue or Pull Request…", "run": "service" },
+            { "id": "github.checks", "title": "GitHub: Checks of This Branch", "run": "service" },
             { "id": "github.open_item", "title": "GitHub: Open Item", "run": "service" },
-            { "id": "github.checks", "title": "GitHub: Checks of This Branch", "run": "service" }
+            { "id": "github.refresh", "title": "GitHub: Refresh", "run": "service" },
+            { "id": "github.sign_in", "title": "GitHub: Sign In with a Token…", "run": "service" },
+            { "id": "github.sign_out", "title": "GitHub: Sign Out", "run": "service" }
         ],
+        "menus": {
+            "tab_context": ["github.open_file", "github.copy_permalink"],
+            "file_context": ["github.open_file", "github.copy_permalink"]
+        },
+        "settings": {
+            "github.url": {
+                "type": "string",
+                "default": "https://github.com",
+                "description": "GitHub's address: github.com, or a GitHub Enterprise server's (https://github.acme.com), whose API is under /api/v3."
+            }
+        },
         "tools": [
             {
                 "name": "github_list",

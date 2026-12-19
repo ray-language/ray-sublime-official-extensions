@@ -2,15 +2,23 @@
 // `ray build --native` (make example-extension). It asks the docker command
 // line, and nothing else, for everything.
 //
-//   the panel docker.items    the containers (the running ones first) and
-//                             the images; one clicked offers what can be
-//                             done with it, in a list
-//   a container               start, stop, restart, its logs in a buffer or
-//                             followed in the Output panel, its details,
-//                             docker inspect in a buffer, remove (asked
-//                             twice)
-//   an image                  its details, docker inspect, remove (asked
-//                             twice)
+//   the panel docker.items    the containers (Compose projects first, then
+//                             the rest, the running ones first), the
+//                             images, the volumes and the networks. A row
+//                             carries what can be done with it: buttons
+//                             over it, all of them in its right-click menu,
+//                             and a click offers them in a list
+//   a container               start, stop, restart, a shell in it (in a
+//                             terminal of the editor), its logs in a buffer
+//                             or followed in the Output panel, its details,
+//                             docker inspect in a buffer, remove
+//   a Compose project         start, stop, restart its containers; down
+//   an image                  run it in a terminal, pull it again, details,
+//                             inspect, remove
+//   a volume, a network       inspect, remove
+//   each section              pull an image; remove what is unused
+//
+// Whatever cannot be undone is asked a second time.
 //
 // The lists are asked again after anything is done, and every so often once
 // the panel has been drawn (docker.refresh_seconds), the panel told only
@@ -36,6 +44,8 @@ struct State {
     // What docker last said there is.
     conts: [Cont],
     images: [Img],
+    vols: [Vol],
+    nets: [Net],
     error: string,
     loaded: bool,
     fetching: bool,
@@ -77,9 +87,23 @@ struct Img {
     age: string,
 }
 
+struct Vol {
+    name: string,
+    driver: string,
+}
+
+struct Net {
+    id: string,
+    name: string,
+    driver: string,
+    scope: string,
+}
+
 struct Listing {
     conts: [Cont],
     images: [Img],
+    vols: [Vol],
+    nets: [Net],
     error: string,
 }
 
@@ -98,6 +122,12 @@ struct Waiting {
     kind: string,
     id: string,
     name: string,
+    // What docker is run with once the reader says yes (purpose "sure").
+    run: [string],
+}
+
+fn waiting(purpose: string, kind: string, id: string, name: string) -> Waiting {
+    Waiting { purpose: purpose, kind: kind, id: id, name: name, run: [] }
 }
 
 struct Parked {
@@ -125,6 +155,8 @@ fn main() -> int {
         events: Channel.new(),
         conts: [],
         images: [],
+        vols: [],
+        nets: [],
         error: "",
         loaded: false,
         fetching: false,
@@ -165,7 +197,9 @@ fn main() -> int {
                     if (ev.listing.is_some()) {
                         listed(
                             st,
-                            ev.listing.unwrap_or(Listing { conts: [], images: [], error: "" })
+                            ev.listing.unwrap_or(
+                                Listing { conts: [], images: [], vols: [], nets: [], error: "" }
+                            )
                         );
                     } else if (ev.done.is_some()) {
                         finished(
@@ -235,8 +269,18 @@ fn heard(st: State, msg: json.Json, method: string) -> unit {
         match (st.waiting.get(asked)) {
             Option.Some(w) => {
                 st.waiting.remove(asked);
-                if (json.member(msg, "error").is_none()) {
-                    answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull));
+                match (json.member(msg, "error")) {
+                    Option.None => answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull)),
+                    Option.Some(e) => {
+                        // An editor older than ray/runInTerminal.
+                        if (w.purpose == "terminal") {
+                            note(
+                                "Docker: this editor cannot open a terminal for an extension ("
+                                    + json.get_string(e, "message").unwrap_or("not supported")
+                                    + "); run it yourself: ${w.name}"
+                            );
+                        }
+                    },
                 }
             },
             Option.None => { },
@@ -325,6 +369,75 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
         note("Docker: ${st.error}");
         return;
     }
+    // One of a row's actions: done at once, on what the row is.
+    let arg = json.get_string(json.member(params, "context").unwrap_or(json.Json.JNull), "arg")
+        .unwrap_or("");
+    if (arg != "" && node != "") {
+        match (target_of(st, node)) {
+            Option.Some(w) => act(st, w, arg),
+            Option.None => {
+                note("Docker: that is no longer there");
+                start_fetch(st);
+            },
+        }
+        return;
+    }
+    if (command == "docker.pull") {
+        act(st, waiting("act", "images", "images", "images"), "pull_new");
+        return;
+    }
+    if (command == "docker.prune") {
+        ask(
+            st,
+            "ray/quickPick",
+            json.obj()
+                .field("title", "Remove what is unused")
+                .field("items", json.arr()
+                .item(choice("Stopped Containers…", "containers"))
+                .item(choice("Dangling Images…", "images"))
+                .item(choice("Unused Volumes…", "volumes"))
+                .item(choice("Unused Networks…", "networks")))
+                .render(),
+            waiting("prune", "", "", "")
+        );
+        return;
+    }
+    if (command == "docker.volume" || command == "docker.network") {
+        if (node != "") {
+            match (target_of(st, node)) {
+                Option.Some(w) => offer(st, w),
+                Option.None => note("Docker: that is no longer there"),
+            }
+            return;
+        }
+        let volume = command == "docker.volume";
+        var items = json.arr();
+        if (volume) {
+            for v in st.vols {
+                items = items.item(json.obj()
+                    .field("label", v.name)
+                    .field("detail", v.driver)
+                    .field("id", "v${SEP}${v.name}"));
+            }
+        } else {
+            for n in st.nets {
+                items = items.item(json.obj()
+                    .field("label", n.name)
+                    .field("detail", "${n.driver} · ${n.scope}")
+                    .field("id", "n${SEP}${n.id}"));
+            }
+        }
+        ask(
+            st,
+            "ray/quickPick",
+            json.obj()
+                .field("title", if (volume) { "Volume" } else { "Network" })
+                .field("items", items)
+                .render(),
+            waiting("which", "node", "", "")
+        );
+        return;
+    }
     if (command == "docker.container") {
         if (node.starts_with("c${SEP}")) {
             offer_container(st, node.substring(2, node.len()));
@@ -346,7 +459,7 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
             st,
             "ray/quickPick",
             json.obj().field("title", "Container").field("items", items).render(),
-            Waiting { purpose: "which", kind: "container", id: "", name: "" }
+            waiting("which", "container", "", "")
         );
     } else if (command == "docker.image") {
         if (node.starts_with("i${SEP}")) {
@@ -368,7 +481,7 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
             st,
             "ray/quickPick",
             json.obj().field("title", "Image").field("items", items).render(),
-            Waiting { purpose: "which", kind: "image", id: "", name: "" }
+            waiting("which", "image", "", "")
         );
     }
 }
@@ -402,6 +515,8 @@ fn listed(st: State, found: Listing) -> unit {
     let first = !st.loaded;
     st.conts = found.conts;
     st.images = found.images;
+    st.vols = found.vols;
+    st.nets = found.nets;
     st.error = found.error;
     st.loaded = true;
     st.fetching = false;
@@ -428,6 +543,12 @@ fn signature(st: State) -> string {
     }
     for i in st.images {
         parts.push("${i.id} ${i.name} ${i.size}");
+    }
+    for v in st.vols {
+        parts.push("v ${v.name} ${v.driver}");
+    }
+    for n in st.nets {
+        parts.push("n ${n.id} ${n.name}");
     }
     parts.join("\n")
 }
@@ -485,13 +606,57 @@ fn last_line(text: string) -> string {
 fn fetch(cmd: [string]) -> Listing {
     let ps = docker(cmd, ["ps", "--all", "--no-trunc", "--format", "{{json .}}"], 8000, false);
     if (!ps.0) {
-        return Listing { conts: [], images: [], error: ps.2 };
+        return Listing { conts: [], images: [], vols: [], nets: [], error: ps.2 };
     }
     let images = docker(cmd, ["images", "--format", "{{json .}}"], 8000, false);
     if (!images.0) {
-        return Listing { conts: [], images: [], error: images.2 };
+        return Listing { conts: [], images: [], vols: [], nets: [], error: images.2 };
     }
-    Listing { conts: containers_of(ps.1), images: images_of(images.1), error: "" }
+    // A docker without these (an older nerdctl) still shows the rest.
+    let vols = docker(cmd, ["volume", "ls", "--format", "{{json .}}"], 8000, false);
+    let nets = docker(cmd, ["network", "ls", "--format", "{{json .}}"], 8000, false);
+    Listing {
+        conts: containers_of(ps.1),
+        images: images_of(images.1),
+        vols: if (vols.0) { volumes_of(vols.1) } else { [] },
+        nets: if (nets.0) { networks_of(nets.1) } else { [] },
+        error: ""
+    }
+}
+
+pub fn volumes_of(text: string) -> [Vol] {
+    var out: [Vol] = [];
+    for line in text.split("\n") {
+        let j = json.parse(line.trim()).unwrap_or(json.Json.JNull);
+        let name = json.get_string(j, "Name").unwrap_or("");
+        if (name != "") {
+            out.push(Vol { name: name, driver: json.get_string(j, "Driver").unwrap_or("") });
+        }
+    }
+    sort_by(out, fn(a: Vol, b: Vol) -> bool {
+        a.name < b.name
+    })
+}
+
+pub fn networks_of(text: string) -> [Net] {
+    var out: [Net] = [];
+    for line in text.split("\n") {
+        let j = json.parse(line.trim()).unwrap_or(json.Json.JNull);
+        let id = json.get_string(j, "ID").unwrap_or("");
+        if (id != "") {
+            out.push(
+                Net {
+                    id: id,
+                    name: json.get_string(j, "Name").unwrap_or(id),
+                    driver: json.get_string(j, "Driver").unwrap_or(""),
+                    scope: json.get_string(j, "Scope").unwrap_or("")
+                }
+            );
+        }
+    }
+    sort_by(out, fn(a: Net, b: Net) -> bool {
+        a.name < b.name
+    })
 }
 
 // `docker ps --format '{{json .}}'`: an object a line. The running ones
@@ -564,6 +729,8 @@ pub fn images_of(text: string) -> [Img] {
     })
 }
 
+// --- the panel ---
+
 fn tree_children(st: State, node: string) -> json.Arr {
     var nodes = json.arr();
     if (node == "") {
@@ -582,144 +749,573 @@ fn tree_children(st: State, node: string) -> json.Arr {
             }
         }
         return nodes
-            .item(json.obj()
-            .field("id", "containers")
-            .field("label", "Containers")
-            .field("detail", "${up} running of ${st.conts.len()}")
-            .field("expandable", st.conts.len() > 0))
-            .item(json.obj()
-            .field("id", "images")
-            .field("label", "Images")
-            .field("detail", "${st.images.len()}")
-            .field("expandable", st.images.len() > 0));
+            .item(row(
+            "containers",
+            "Containers",
+            "${up} running of ${st.conts.len()}",
+            st.conts.len() > 0,
+            "",
+            st
+        ))
+            .item(row("images", "Images", "${st.images.len()}", st.images.len() > 0, "", st))
+            .item(row("volumes", "Volumes", "${st.vols.len()}", st.vols.len() > 0, "", st))
+            .item(row("networks", "Networks", "${st.nets.len()}", st.nets.len() > 0, "", st));
     }
     if (node == "containers") {
+        // Each Compose project once, by name, then the containers of none.
+        for p in projects_of(st.conts) {
+            var up = 0;
+            var all = 0;
+            for c in st.conts {
+                if (c.project == p) {
+                    all = all + 1;
+                    if (c.state == "running") {
+                        up = up + 1;
+                    }
+                }
+            }
+            let mark = if (up == all) { "●" } else if (up == 0) { "○" } else { "◐" };
+            nodes = nodes.item(
+                row(
+                    "p${SEP}${p}",
+                    "${mark} ${p}",
+                    "Compose · ${up} running of ${all}",
+                    true,
+                    "",
+                    st
+                )
+            );
+        }
         for c in st.conts {
-            let mark = if (c.state == "running") { "●" } else { "○" };
-            let group = if (c.project == "") { "" } else { " · ${c.project}" };
-            nodes = nodes.item(json.obj()
-                .field("id", "c${SEP}${c.id}")
-                .field("label", "${mark} ${c.name}")
-                .field("detail", "${c.image} · ${c.status}${group}")
-                .field("command", "docker.container"));
+            if (c.project == "") {
+                nodes = nodes.item(container_row(st, c));
+            }
+        }
+    } else if (node.starts_with("p${SEP}")) {
+        let p = node.substring(2, node.len());
+        for c in st.conts {
+            if (c.project == p) {
+                nodes = nodes.item(container_row(st, c));
+            }
         }
     } else if (node == "images") {
         for i in st.images {
-            nodes = nodes.item(json.obj()
-                .field("id", "i${SEP}${i.id}")
-                .field("label", i.name)
-                .field("detail", "${i.size} · ${i.age}")
-                .field("command", "docker.image"));
+            nodes = nodes.item(
+                row("i${SEP}${i.id}", i.name, "${i.size} · ${i.age}", false, "docker.image", st)
+            );
+        }
+    } else if (node == "volumes") {
+        for v in st.vols {
+            // An anonymous one is named by 64 hex digits: its first 12 say
+            // which, as docker's own short ids do.
+            let anonymous = anonymous_volume(v.name);
+            nodes = nodes.item(
+                row(
+                    "v${SEP}${v.name}",
+                    if (anonymous) { v.name.substring(0, 12) } else { v.name },
+                    if (anonymous) { "${v.driver} · anonymous" } else { v.driver },
+                    false,
+                    "docker.volume",
+                    st
+                )
+            );
+        }
+    } else if (node == "networks") {
+        for n in st.nets {
+            nodes = nodes.item(
+                row(
+                    "n${SEP}${n.id}",
+                    n.name,
+                    "${n.driver} · ${n.scope}",
+                    false,
+                    "docker.network",
+                    st
+                )
+            );
         }
     }
     nodes
 }
 
+fn container_row(st: State, c: Cont) -> json.Obj {
+    let mark = if (c.state == "running") { "●" } else { "○" };
+    row(
+        "c${SEP}${c.id}",
+        "${mark} ${c.name}",
+        "${c.image} · ${c.status}",
+        false,
+        "docker.container",
+        st
+    )
+}
+
+// A node of the panel, with what can be done to it.
+fn row(
+    id: string,
+    label: string,
+    detail: string,
+    expandable: bool,
+    command: string,
+    st: State
+) -> json.Obj {
+    var n = json.obj()
+        .field("id", id)
+        .field("label", label)
+        .field("detail", detail)
+        .field("expandable", expandable);
+    if (command != "") {
+        n = n.field("command", command);
+    }
+    match (target_of(st, id)) {
+        Option.Some(w) => {
+            var list = json.arr();
+            for a in actions_of(st, w) {
+                var item = json.obj()
+                    .field("command", command_for(w.kind))
+                    .field("arg", a.arg)
+                    .field("title", a.title)
+                    .field("icon", a.icon);
+                if (a.inline) {
+                    item = item.field("inline", true);
+                }
+                if (a.danger) {
+                    item = item.field("danger", true);
+                }
+                list = list.item(item);
+            }
+            n = n.field("actions", list);
+        },
+        Option.None => { },
+    }
+    n
+}
+
+pub fn anonymous_volume(name: string) -> bool {
+    if (name.len() != 64) {
+        return false;
+    }
+    for ch in name.chars() {
+        let c = to_string(ch);
+        if (!((c >= "0" && c <= "9") || (c >= "a" && c <= "f"))) {
+            return false;
+        }
+    }
+    true
+}
+
+// The Compose projects there are containers of, each once, by name.
+pub fn projects_of(conts: [Cont]) -> [string] {
+    var out: [string] = [];
+    for c in conts {
+        if (c.project != "" && !out.contains(c.project)) {
+            out.push(c.project);
+        }
+    }
+    sort_by(out, fn(a: string, b: string) -> bool {
+        a < b
+    })
+}
+
 // --- what can be done ---
+
+struct Action {
+    arg: string,
+    title: string,
+    icon: string,
+    inline: bool,
+    danger: bool,
+}
+
+fn action(arg: string, title: string, icon: string, inline: bool) -> Action {
+    Action { arg: arg, title: title, icon: icon, inline: inline, danger: false }
+}
+
+fn danger(arg: string, title: string, icon: string, inline: bool) -> Action {
+    Action { arg: arg, title: title, icon: icon, inline: inline, danger: true }
+}
+
+// Which of the extension's commands a node's actions are run as.
+fn command_for(kind: string) -> string {
+    if (kind == "image" || kind == "images") {
+        "docker.image"
+    } else if (kind == "volume" || kind == "volumes") {
+        "docker.volume"
+    } else if (kind == "network" || kind == "networks") {
+        "docker.network"
+    } else {
+        "docker.container"
+    }
+}
+
+// What a node of the panel is, as what is done to it is told.
+fn target_of(st: State, node: string) -> Option<Waiting> {
+    if (node == "containers" || node == "images" || node == "volumes" || node == "networks") {
+        return Option.Some(waiting("act", node, node, node));
+    }
+    let id = if (node.len() > 2) { node.substring(2, node.len()) } else { "" };
+    if (node.starts_with("c${SEP}")) {
+        for c in st.conts {
+            if (c.id == id) {
+                return Option.Some(waiting("act", "container", c.id, c.name));
+            }
+        }
+    } else if (node.starts_with("p${SEP}")) {
+        for c in st.conts {
+            if (c.project == id) {
+                return Option.Some(waiting("act", "project", id, id));
+            }
+        }
+    } else if (node.starts_with("i${SEP}")) {
+        for i in st.images {
+            if (i.id == id) {
+                return Option.Some(waiting("act", "image", i.id, i.name));
+            }
+        }
+    } else if (node.starts_with("v${SEP}")) {
+        for v in st.vols {
+            if (v.name == id) {
+                return Option.Some(waiting("act", "volume", v.name, v.name));
+            }
+        }
+    } else if (node.starts_with("n${SEP}")) {
+        for n in st.nets {
+            if (n.id == id) {
+                return Option.Some(waiting("act", "network", n.id, n.name));
+            }
+        }
+    }
+    Option.None
+}
+
+// What can be done to it, in the order offered. Only these are done.
+fn actions_of(st: State, w: Waiting) -> [Action] {
+    var out: [Action] = [];
+    if (w.kind == "container") {
+        for c in st.conts {
+            if (c.id == w.id) {
+                if (c.state == "running") {
+                    out.push(action("shell", "Open a Shell in It", "terminal", true));
+                    out.push(action("logs", "Logs", "logs", true));
+                    out.push(
+                        action("follow", "Follow the Logs in the Output Panel", "follow", false)
+                    );
+                    out.push(action("restart", "Restart", "restart", true));
+                    out.push(action("stop", "Stop", "stop", true));
+                } else {
+                    out.push(action("start", "Start", "play", true));
+                    out.push(action("logs", "Logs", "logs", true));
+                }
+                out.push(action("details", "Details", "info", false));
+                out.push(action("inspect", "Inspect", "inspect", false));
+                if (c.state != "running") {
+                    out.push(danger("remove", "Remove…", "trash", true));
+                }
+            }
+        }
+    } else if (w.kind == "project") {
+        var up = 0;
+        var all = 0;
+        for c in st.conts {
+            if (c.project == w.id) {
+                all = all + 1;
+                if (c.state == "running") {
+                    up = up + 1;
+                }
+            }
+        }
+        if (up < all) {
+            out.push(action("start", "Start Its Containers", "play", true));
+        }
+        if (up > 0) {
+            out.push(action("restart", "Restart Its Containers", "restart", true));
+            out.push(action("stop", "Stop Its Containers", "stop", true));
+        }
+        out.push(danger("down", "Down: Remove Its Containers and Networks…", "down", false));
+    } else if (w.kind == "image") {
+        out.push(action("run", "Run in a Terminal", "play", true));
+        if (!w.name.contains("<none>")) {
+            out.push(action("pull", "Pull Again", "download", true));
+        }
+        out.push(action("details", "Details", "info", false));
+        out.push(action("inspect", "Inspect", "inspect", false));
+        out.push(danger("remove", "Remove…", "trash", true));
+    } else if (w.kind == "volume") {
+        out.push(action("inspect", "Inspect", "inspect", true));
+        out.push(danger("remove", "Remove…", "trash", true));
+    } else if (w.kind == "network") {
+        out.push(action("inspect", "Inspect", "inspect", true));
+        // Docker's own cannot be removed.
+        if (w.name != "bridge" && w.name != "host" && w.name != "none") {
+            out.push(danger("remove", "Remove…", "trash", true));
+        }
+    } else if (w.kind == "containers") {
+        out.push(danger("prune", "Remove Stopped Containers…", "clean", true));
+    } else if (w.kind == "images") {
+        out.push(action("pull_new", "Pull an Image…", "download", true));
+        out.push(danger("prune", "Remove Dangling Images…", "clean", true));
+    } else if (w.kind == "volumes") {
+        out.push(danger("prune", "Remove Unused Volumes…", "clean", true));
+    } else if (w.kind == "networks") {
+        out.push(danger("prune", "Remove Unused Networks…", "clean", true));
+    }
+    out
+}
 
 fn choice(label: string, action: string) -> json.Obj {
     json.obj().field("label", label).field("action", action)
 }
 
-fn offer_container(st: State, id: string) -> unit {
-    for c in st.conts {
-        if (c.id == id) {
-            var items = json.arr();
-            if (c.state == "running") {
-                items = items
-                    .item(choice("Logs", "logs"))
-                    .item(choice("Follow the Logs in the Output Panel", "follow"))
-                    .item(choice("Stop", "stop"))
-                    .item(choice("Restart", "restart"));
-            } else {
-                items = items.item(choice("Start", "start")).item(choice("Logs", "logs"));
+// A node clicked: what can be done to it, in a list.
+fn offer(st: State, w: Waiting) -> unit {
+    var items = json.arr();
+    for a in actions_of(st, w) {
+        items = items.item(choice(a.title, a.arg));
+    }
+    var title = w.name;
+    if (w.kind == "container") {
+        for c in st.conts {
+            if (c.id == w.id) {
+                title = "${c.name} (${c.status})";
             }
-            items = items.item(choice("Details", "details")).item(choice("Inspect", "inspect"));
-            if (c.state != "running") {
-                items = items.item(choice("Remove…", "remove"));
-            }
-            ask(
-                st,
-                "ray/quickPick",
-                json.obj().field("title", "${c.name} (${c.status})").field("items", items).render(),
-                Waiting { purpose: "act", kind: "container", id: c.id, name: c.name }
-            );
-            return;
         }
     }
-    note("Docker: that container is no longer there");
-    start_fetch(st);
+    ask(st, "ray/quickPick", json.obj().field("title", title).field("items", items).render(), w);
+}
+
+fn offer_container(st: State, id: string) -> unit {
+    match (target_of(st, "c${SEP}${id}")) {
+        Option.Some(w) => offer(st, w),
+        Option.None => {
+            note("Docker: that container is no longer there");
+            start_fetch(st);
+        },
+    }
 }
 
 fn offer_image(st: State, id: string) -> unit {
-    for i in st.images {
-        if (i.id == id) {
-            ask(
-                st,
-                "ray/quickPick",
-                json.obj()
-                    .field("title", i.name)
-                    .field("items", json.arr()
-                    .item(choice("Details", "details"))
-                    .item(choice("Inspect", "inspect"))
-                    .item(choice("Remove…", "remove")))
-                    .render(),
-                Waiting { purpose: "act", kind: "image", id: i.id, name: i.name }
-            );
-            return;
-        }
+    match (target_of(st, "i${SEP}${id}")) {
+        Option.Some(w) => offer(st, w),
+        Option.None => {
+            note("Docker: that image is no longer there");
+            start_fetch(st);
+        },
     }
-    note("Docker: that image is no longer there");
-    start_fetch(st);
 }
 
 fn answered(st: State, w: Waiting, result: json.Json) -> unit {
     if (w.purpose == "which") {
         let id = json.get_string(result, "id").unwrap_or("");
-        if (id != "" && w.kind == "container") {
+        if (id == "") {
+            return;
+        }
+        if (w.kind == "container") {
             offer_container(st, id);
-        } else if (id != "") {
+        } else if (w.kind == "image") {
             offer_image(st, id);
-        }
-        return;
-    }
-    let action = json.get_string(result, "action").unwrap_or("");
-    if (w.purpose == "sure") {
-        if (action == "remove") {
-            let verb = if (w.kind == "image") { "rmi" } else { "rm" };
-            start_job(st, "act", "remove ${w.name}", [verb, w.id], 60000, false);
-        }
-        return;
-    }
-    if (w.purpose != "act" || action == "") {
-        return;
-    }
-    if (action == "start" || action == "stop" || action == "restart") {
-        start_job(st, "act", "${action} ${w.name}", [action, w.id], 90000, false);
-    } else if (action == "logs") {
-        start_job(st, "logs", w.name, ["logs", "--tail", "${st.log_lines}", w.id], 30000, true);
-    } else if (action == "follow") {
-        start_follow(st, w.id, w.name);
-    } else if (action == "inspect") {
-        start_job(st, "inspect", w.name, ["inspect", w.id], 30000, false);
-    } else if (action == "details") {
-        show_details(st, w);
-    } else if (action == "remove") {
-        let warning = if (w.kind == "image") {
-            "Remove the image ${w.name}"
         } else {
-            "Remove ${w.name}, and what it wrote outside its volumes"
+            match (target_of(st, id)) {
+                Option.Some(t) => offer(st, t),
+                Option.None => { },
+            }
+        }
+        return;
+    }
+    if (w.purpose == "pull") {
+        let name = match (result) {
+            json.Json.JStr(v) => v.trim(),
+            _ => "",
         };
+        if (name != "") {
+            start_job(st, "act", "pull ${name}", ["pull", name], 1800000, false);
+        }
+        return;
+    }
+    let chosen = json.get_string(result, "action").unwrap_or("");
+    if (w.purpose == "sure") {
+        if (chosen == "go") {
+            start_job(st, "act", w.name, w.run, 300000, false);
+        }
+        return;
+    }
+    if (w.purpose == "prune") {
+        if (chosen != "") {
+            act(st, waiting("act", chosen, chosen, chosen), "prune");
+        }
+        return;
+    }
+    if (w.purpose == "act" && chosen != "") {
+        act(st, w, chosen);
+    }
+}
+
+// Something offered done: refused when it is not offered (a running
+// container is not removed, whoever asks).
+fn act(st: State, w: Waiting, what: string) -> unit {
+    var offered = false;
+    for a in actions_of(st, w) {
+        if (a.arg == what) {
+            offered = true;
+        }
+    }
+    if (!offered) {
+        note("Docker: that cannot be done to ${w.name} now");
+        start_fetch(st);
+        return;
+    }
+    if (w.kind == "container") {
+        if (what == "start" || what == "stop" || what == "restart") {
+            start_job(st, "act", "${what} ${w.name}", [what, w.id], 90000, false);
+        } else if (what == "logs") {
+            start_job(st, "logs", w.name, ["logs", "--tail", "${st.log_lines}", w.id], 30000, true);
+        } else if (what == "follow") {
+            start_follow(st, w.id, w.name);
+        } else if (what == "inspect") {
+            start_job(st, "inspect", w.name, ["inspect", w.id], 30000, false);
+        } else if (what == "details") {
+            show_details(st, w);
+        } else if (what == "shell") {
+            // bash where the image has it, sh where it has not.
+            in_terminal(
+                st,
+                [
+                    "exec",
+                    "-it",
+                    w.id,
+                    "sh",
+                    "-c",
+                    "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"
+                ],
+                w.name
+            );
+        } else if (what == "remove") {
+            sure(
+                st,
+                "Remove ${w.name}? It cannot be undone",
+                "Remove ${w.name}, and what it wrote outside its volumes",
+                "remove ${w.name}",
+                ["rm", w.id]
+            );
+        }
+    } else if (w.kind == "project") {
+        if (what == "down") {
+            sure(
+                st,
+                "Take ${w.name} down? It cannot be undone",
+                "Stop and remove the containers and networks of ${w.name}",
+                "down ${w.name}",
+                ["compose", "-p", w.id, "down"]
+            );
+            return;
+        }
+        // Its containers, by docker itself: no Compose file is needed.
+        var args: [string] = [what];
+        for c in st.conts {
+            if (c.project == w.id) {
+                let running = c.state == "running";
+                if (what == "restart"
+                    || (what == "start" && !running)
+                    || (what == "stop" && running)) {
+                    args.push(c.id);
+                }
+            }
+        }
+        start_job(st, "act", "${what} ${w.name}", args, 180000, false);
+    } else if (w.kind == "image") {
+        if (what == "run") {
+            let image = if (w.name.contains("<none>")) { w.id } else { w.name };
+            in_terminal(st, ["run", "--rm", "-it", image], image);
+        } else if (what == "pull") {
+            start_job(st, "act", "pull ${w.name}", ["pull", w.name], 1800000, false);
+        } else if (what == "inspect") {
+            start_job(st, "inspect", w.name, ["image", "inspect", w.id], 30000, false);
+        } else if (what == "details") {
+            show_details(st, w);
+        } else if (what == "remove") {
+            sure(
+                st,
+                "Remove ${w.name}? It cannot be undone",
+                "Remove the image ${w.name}",
+                "remove ${w.name}",
+                ["rmi", w.id]
+            );
+        }
+    } else if (w.kind == "volume" || w.kind == "network") {
+        if (what == "inspect") {
+            start_job(st, "inspect", w.name, [w.kind, "inspect", w.id], 30000, false);
+        } else if (what == "remove") {
+            let what_goes = if (w.kind == "volume") {
+                "Remove the volume ${w.name}, and everything in it"
+            } else {
+                "Remove the network ${w.name}"
+            };
+            sure(
+                st,
+                "Remove ${w.name}? It cannot be undone",
+                what_goes,
+                "remove ${w.name}",
+                [w.kind, "rm", w.id]
+            );
+        }
+    } else if (what == "pull_new") {
         ask(
             st,
-            "ray/quickPick",
-            json.obj()
-                .field("title", "Remove ${w.name}? It cannot be undone")
-                .field("items", json.arr().item(choice("Keep It", "keep")).item(choice(warning, "remove")))
-                .render(),
-            Waiting { purpose: "sure", kind: w.kind, id: w.id, name: w.name }
+            "ray/input",
+            json.obj().field("title", "Pull an Image").field("placeholder", "nginx:latest").render(),
+            waiting("pull", "", "", "")
+        );
+    } else if (what == "prune") {
+        let (label, verb) = if (w.kind == "containers") {
+            ("Remove every stopped container", "container")
+        } else if (w.kind == "images") {
+            ("Remove every dangling image (one with no name)", "image")
+        } else if (w.kind == "volumes") {
+            ("Remove every volume no container uses, and what is in it", "volume")
+        } else {
+            ("Remove every network no container uses", "network")
+        };
+        sure(
+            st,
+            "Remove the unused ${w.kind}? It cannot be undone",
+            label,
+            "remove the unused ${w.kind}",
+            [verb, "prune", "-f"]
         );
     }
+}
+
+// Asked a second time; docker is run with `run` only on yes.
+fn sure(st: State, question: string, yes: string, title: string, run: [string]) -> unit {
+    ask(
+        st,
+        "ray/quickPick",
+        json.obj()
+            .field("title", question)
+            .field("items", json.arr().item(choice("Keep It", "keep")).item(choice(yes, "go")))
+            .render(),
+        Waiting { purpose: "sure", kind: "", id: "", name: title, run: run }
+    );
+}
+
+// docker with `args`, typed into a new terminal of the editor, where the
+// reader takes it over.
+fn in_terminal(st: State, args: [string], name: string) -> unit {
+    var command: [string] = [];
+    for w in st.cmd {
+        command.push(w);
+    }
+    for a in args {
+        command.push(a);
+    }
+    var params = json.arr();
+    for w in command {
+        params = params.item(w);
+    }
+    ask(
+        st,
+        "ray/runInTerminal",
+        json.obj().field("command", params).field("name", name).render(),
+        waiting("terminal", "", "", command.join(" "))
+    );
 }
 
 fn pair(name: string, value: string) -> json.Obj {
@@ -833,7 +1429,7 @@ fn open_buffer(st: State, text: string, title: string, language: string) -> unit
             .field("title", title.replace("/", "-"))
             .field("language", language)
             .render(),
-        Waiting { purpose: "opened", kind: "", id: "", name: "" }
+        waiting("opened", "", "", "")
     );
 }
 

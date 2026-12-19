@@ -6,21 +6,36 @@
 // Content-Length framing) and shows the open folder's GitHub repository —
 // the one its git remote "origin" names:
 //
-//   the panel github.items     Pull requests, Issues (the open ones) and the
-//                              current branch's checks (ray/treeChildren); an
-//                              item opens its sheet
-//   the web sheet github.item  an issue or a pull request: its description
-//                              and comments, and a pull request's branches,
-//                              size and checks (ui/item.html)
+//   the panel github.items     the repository and its pages, the current
+//                              branch (its pull request and its checks), my
+//                              pull requests, the reviews asked of me, the
+//                              issues assigned to me, and the open pull
+//                              requests and issues (ray/treeChildren). A row
+//                              clicked opens its page on GitHub; its buttons
+//                              copy the link, check a pull request out
+//   the commands               open the repository, the branch's pull request
+//                              or the page to create one, a new issue with
+//                              the selection quoted, a file's (or lines')
+//                              page and permalink
 //   the status bar             the current branch's checks, looked at every
-//                              minute; clicked, they are shown whole
+//                              minute while the window is focused
+//                              (ray/didChangeFocus); clicked, their page
 //   the tools github_list      the open pull requests or issues, and one of
 //   and github_item            them whole, for the agent
+//
+// It does the day's small things and takes the reader to GitHub for the
+// rest: reviewing, commenting and merging are done better there.
 //
 // The token: the one the reader gave (GitHub: Sign In with a Token…, kept in
 // the keychain as the secret "token"), or else the GitHub CLI's (`gh auth
 // token`, asked once and never kept), or else none — enough for a public
 // repository, at GitHub's lower rate.
+//
+// GitHub allows 5000 requests an hour to a signed-in account, shared by
+// everything that uses it (the GitHub CLI, other tools). So each answer is
+// kept with its ETag and asked for again with If-None-Match: an unchanged
+// one is a 304, which GitHub does not count. And once the limit is spent
+// nothing is asked until GitHub says it starts again (x-ratelimit-reset).
 //
 // Only the loop writes to stdout: a fiber hands what it has to say to the
 // loop (Event.out), so two fibers' messages never mix. And no fiber calls a
@@ -38,6 +53,15 @@ struct State {
     // "owner/name", or "" when the folder is not a GitHub repository.
     repo: string,
     gitdir: string,
+    // Where the repository's config and remote refs are (a worktree's
+    // common directory).
+    common: string,
+    // GitHub's pages ("https://github.com", or an Enterprise server's), and
+    // its API.
+    web: string,
+    api: string,
+    // The GitHub CLI, once looked for: "" for none, "-" not looked for yet.
+    gh: string,
     token: string,
     // Where the token came from: "keychain", "gh" or "".
     source: string,
@@ -50,6 +74,31 @@ struct State {
     // When the checks were last looked at, and whether a look is under way.
     checked_at: int,
     checking: bool,
+    // Whether the window is the one the reader is using: the checks are only
+    // looked at then.
+    focused: bool,
+    // What GitHub answered, by path, with its ETag (see Api).
+    cache: Map<string, Cached>,
+    // When GitHub's limit starts again (milliseconds since the epoch), while
+    // it is spent; 0 otherwise.
+    limited_until: int,
+}
+
+// An answer GitHub gave, and the ETag to ask for it again with.
+struct Cached {
+    etag: string,
+    body: string,
+}
+
+// What a fiber asks GitHub with: the token, the answers known so far (a copy:
+// a fiber has its own), and what it learns — new answers, a spent limit —
+// which goes back to the loop in its Event and is kept there.
+struct Api {
+    base: string,
+    token: string,
+    known: Map<string, Cached>,
+    learned: Map<string, Cached>,
+    limited_until: int,
 }
 
 struct Event {
@@ -58,6 +107,8 @@ struct Event {
     out: Option<string>,
     // A look at the checks is over.
     checked: bool,
+    // What a fiber learned of GitHub, to keep.
+    api: Option<Api>,
 }
 
 struct Job {
@@ -75,6 +126,12 @@ struct Parked {
 
 struct Waiting {
     purpose: string,
+    // What to say when the editor cannot do it (an address, a link).
+    text: string,
+}
+
+fn waiting(purpose: string) -> Waiting {
+    Waiting { purpose: purpose, text: "" }
 }
 
 // What the API answers about a branch's checks.
@@ -82,7 +139,11 @@ struct Check {
     name: string,
     status: string,
     conclusion: string,
+    // Its page on GitHub.
+    url: string,
 }
+
+const WEB: string = "https://github.com";
 
 const API: string = "https://api.github.com";
 
@@ -90,9 +151,16 @@ const TIMEOUT_MS: int = 15000;
 
 const CHECK_EVERY_MS: int = 60000;
 
+// Answers kept at most; past it the oldest are let go all at once.
+const CACHE_MAX: int = 50;
+
 const SEP: string = "\u{1}";
 
-const ITEM_NODE: string = "item\u{1}";
+const PULL_NODE: string = "pull\u{1}";
+
+const ISSUE_NODE: string = "issue\u{1}";
+
+const CHECK_NODE: string = "check\u{1}";
 
 const FAILED: [string] = [
     "failure",
@@ -111,6 +179,10 @@ fn main() -> int {
         folder: "",
         repo: "",
         gitdir: "",
+        common: "",
+        web: WEB,
+        api: API,
+        gh: "-",
         token: "",
         source: "",
         loaded: false,
@@ -120,7 +192,10 @@ fn main() -> int {
         running: Map.new(),
         events: Channel.new(),
         checked_at: 0,
-        checking: false
+        checking: false,
+        focused: true,
+        cache: Map.new(),
+        limited_until: 0
     };
     let events = st.events;
     let _reader = spawn(fn() -> unit {
@@ -130,7 +205,13 @@ fn main() -> int {
             reading = chunk.is_some();
             send(
                 events,
-                Event { input: chunk, answer: Option.None, out: Option.None, checked: false }
+                Event {
+                    input: chunk,
+                    answer: Option.None,
+                    out: Option.None,
+                    checked: false,
+                    api: Option.None
+                }
             );
         }
     });
@@ -148,11 +229,18 @@ fn main() -> int {
                     if (ev.checked) {
                         st.checking = false;
                     }
+                    match (ev.api) {
+                        Option.Some(api) => keep_learned(st, api),
+                        Option.None => { },
+                    }
                     match (ev.answer) {
                         Option.Some(done) => answered_job(st, done),
                         Option.None => { },
                     }
-                    let quiet = ev.out.is_some() || ev.answer.is_some() || ev.checked;
+                    let quiet = ev.out.is_some()
+                        || ev.answer.is_some()
+                        || ev.checked
+                        || ev.api.is_some();
                     if (!quiet) {
                         match (ev.input) {
                             Option.Some(chunk) => {
@@ -172,7 +260,9 @@ fn main() -> int {
         tell_progress(st);
         if (st.loaded
             && st.repo != ""
+            && st.focused
             && !st.checking
+            && time.now() >= st.limited_until
             && time.now() - st.checked_at >= CHECK_EVERY_MS) {
             look_at_checks(st);
         }
@@ -215,17 +305,29 @@ fn heard(st: State, msg: json.Json, method: string) -> unit {
     }
     if (method == "initialize") {
         st.folder = json.get_string(params, "folder").unwrap_or("");
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
         reply(id, "{\"capabilities\": {}}");
         find_repo(st);
-        ask(
-            st,
-            "ray/getSecret",
-            json.obj().field("name", "token").render(),
-            Waiting { purpose: "token" }
-        );
+        ask(st, "ray/getSecret", json.obj().field("name", "token").render(), waiting("token"));
         return;
     }
     if (method == "ray/activate" || method == "initialized") {
+        return;
+    }
+    // Back in the window: the checks are looked at again when they are due,
+    // which after a while away is now.
+    if (method == "ray/didChangeSettings") {
+        let before = st.web;
+        take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
+        if (st.web != before) {
+            st.cache = Map.new();
+            find_repo(st);
+            refresh(st);
+        }
+        return;
+    }
+    if (method == "ray/didChangeFocus") {
+        st.focused = json.get_bool(params, "focused").unwrap_or(true);
         return;
     }
     if (method == "shutdown") {
@@ -254,12 +356,13 @@ fn heard(st: State, msg: json.Json, method: string) -> unit {
 
 fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
     let repo = st.repo;
-    let token = st.token;
+    let api = api_of(st, st.token);
     if (method == "ray/runCommand") {
         reply(id, "null");
         let command = json.get_string(params, "command").unwrap_or("");
         let context = json.member(params, "context").unwrap_or(json.Json.JNull);
         let node = json.get_string(context, "node").unwrap_or("");
+        let arg = json.get_string(context, "arg").unwrap_or("");
         if (command == "github.sign_in") {
             ask(
                 st,
@@ -269,15 +372,17 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
                     .field("prompt", "A personal access token (classic: repo scope; fine-grained: issues, pull requests, checks and contents, read-only)")
                     .field("password", true)
                     .render(),
-                Waiting { purpose: "sign_in" }
+                waiting("sign_in")
             );
-        } else if (command == "github.sign_out") {
+            return;
+        }
+        if (command == "github.sign_out") {
             if (st.source == "keychain") {
                 ask(
                     st,
                     "ray/setSecret",
                     json.obj().field("name", "token").field("value", "").render(),
-                    Waiting { purpose: "forgot" }
+                    waiting("forgot")
                 );
                 st.token = "";
                 st.source = "";
@@ -288,14 +393,69 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
             } else {
                 note("GitHub: not signed in");
             }
-        } else if (command == "github.refresh") {
+            return;
+        }
+        if (command == "github.refresh") {
             find_repo(st);
             refresh(st);
-        } else if (command == "github.open_number") {
-            if (repo == "") {
-                note(no_repo_text(st));
+            return;
+        }
+        if (repo == "") {
+            note(no_repo_text(st));
+            return;
+        }
+        let branch = branch_of(st.gitdir);
+        if (command == "github.open_item") {
+            on_node(st, node, arg);
+        } else if (command == "github.open_repo") {
+            open_page(st, repo_url(st));
+        } else if (command == "github.create_pr") {
+            open_create_pr(st, branch);
+        } else if (command == "github.branch_pr") {
+            // Its pull request when it has one, else the page to make one.
+            if (branch == "") {
+                note("GitHub: no branch is checked out");
                 return;
             }
+            let base = repo_url(st);
+            let events = st.events;
+            let _f = spawn(fn() -> unit {
+                let text = match (branch_pulls(api, repo, branch)) {
+                    Result.Ok(found) => {
+                        if (found.len() > 0) {
+                            open_page_text("${base}/pull/${found[0].0}")
+                        } else {
+                            open_page_text("${base}/compare/${url_path(branch)}?expand=1")
+                        }
+                    },
+                    Result.Err(e) => note_text("GitHub: ${e}"),
+                };
+                send(events, said_event(text, api));
+            });
+        } else if (command == "github.new_issue") {
+            let place = place_of(st, context);
+            var body = "";
+            let quoted_text = selection_text(context);
+            if (place != "") {
+                body = place;
+                if (quoted_text != "") {
+                    body = "${body}\n\n```\n${clipped(quoted_text, 4000)}\n```";
+                }
+            }
+            let query = if (body == "") { "" } else { "?body=${url_part(body)}" };
+            open_page(st, "${repo_url(st)}/issues/new${query}");
+        } else if (command == "github.open_file" || command == "github.copy_permalink") {
+            let place = place_of(st, context);
+            if (place == "") {
+                note("GitHub: that file is not in ${repo}'s folder");
+                return;
+            }
+            if (command == "github.open_file") {
+                open_page(st, place);
+            } else {
+                copy_link(st, place);
+            }
+        } else if (command == "github.open_number") {
             ask(
                 st,
                 "ray/input",
@@ -303,30 +463,10 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
                     .field("title", "Open in ${repo}")
                     .field("prompt", "The issue's or pull request's number")
                     .render(),
-                Waiting { purpose: "number" }
+                waiting("number")
             );
-        } else if (command == "github.open_item" && node.starts_with(ITEM_NODE)) {
-            open_item(st, node.substring(ITEM_NODE.len(), node.len()));
         } else if (command == "github.checks") {
-            if (repo == "") {
-                note(no_repo_text(st));
-                return;
-            }
-            let branch = branch_of(st.gitdir);
-            let events = st.events;
-            let _f = spawn(fn() -> unit {
-                let text = match (checks_of(token, repo, branch)) {
-                    Result.Ok(checks) => notification(
-                        "ray/showDetail",
-                        json.obj()
-                            .field("title", "Checks of ${branch}")
-                            .field("fields", check_fields(checks))
-                            .render()
-                    ),
-                    Result.Err(e) => note_text("GitHub: ${e}"),
-                };
-                send(events, out_event(text));
-            });
+            open_page(st, checks_url(st, branch));
         }
     } else if (method == "ray/treeChildren") {
         let node = json.get_string(params, "node").unwrap_or("");
@@ -339,52 +479,18 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
             );
             return;
         }
+        let branch = branch_of(st.gitdir);
         if (node == "") {
-            let branch = branch_of(st.gitdir);
-            reply(
-                id,
-                json.obj()
-                    .field("nodes", json.arr()
-                    .item(json.obj()
-                    .field("id", "pulls")
-                    .field("label", "Pull requests")
-                    .field("detail", repo)
-                    .field("expandable", true))
-                    .item(json.obj().field("id", "issues").field("label", "Issues").field("expandable", true))
-                    .item(json.obj()
-                    .field("id", "checks")
-                    .field("label", "Checks")
-                    .field("detail", branch)
-                    .field("expandable", true)))
-                    .render()
-            );
+            reply(id, json.obj().field("nodes", top_nodes(st, branch)).render());
             return;
         }
-        let branch = branch_of(st.gitdir);
-        start_job(st, id, "Asking GitHub", fn() -> (string, bool) {
-            match (tree_children(token, repo, branch, node)) {
+        let signed_in = st.token != "";
+        let pushed = remote_sha(st.common, branch);
+        start_job(st, id, "Asking GitHub", api, fn(a: Api) -> (string, bool) {
+            match (tree_children(a, repo, branch, pushed, node, signed_in)) {
                 Result.Ok(nodes) => (json.obj().field("nodes", nodes).render(), true),
                 Result.Err(e) => (e, false),
             }
-        });
-    } else if (method == "ray/viewMessage") {
-        let instance = json.get_int(params, "instance").unwrap_or(-1);
-        let number = parse_int(json.get_string(params, "context").unwrap_or("")).unwrap_or(0);
-        let events = st.events;
-        let _f = spawn(fn() -> unit {
-            let message = match (item_of(token, repo, number)) {
-                Result.Ok(item) => json.obj().field("type", "item").field("item", item),
-                Result.Err(e) => json.obj().field("type", "error").field("message", e),
-            };
-            send(
-                events,
-                out_event(
-                    notification(
-                        "ray/postMessage",
-                        json.obj().field("instance", instance).field("message", message).render()
-                    )
-                )
-            );
         });
     } else if (method == "ray/callTool") {
         let arguments = json.member(params, "arguments").unwrap_or(json.Json.JNull);
@@ -396,8 +502,8 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
         if (tool == "github_list") {
             let kind = json.get_string(arguments, "kind").unwrap_or("issues");
             let state = json.get_string(arguments, "state").unwrap_or("open");
-            start_job(st, id, "Asking GitHub for the agent", fn() -> (string, bool) {
-                let said = match (list_text(token, repo, kind, state)) {
+            start_job(st, id, "Asking GitHub for the agent", api, fn(a: Api) -> (string, bool) {
+                let said = match (list_text(a, repo, kind, state)) {
                     Result.Ok(t) => t,
                     Result.Err(e) => "GitHub did not answer: ${e}",
                 };
@@ -405,8 +511,8 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
             });
         } else if (tool == "github_item") {
             let number = json.get_int(arguments, "number").unwrap_or(0);
-            start_job(st, id, "Asking GitHub for the agent", fn() -> (string, bool) {
-                let said = match (item_of(token, repo, number)) {
+            start_job(st, id, "Asking GitHub for the agent", api, fn(a: Api) -> (string, bool) {
+                let said = match (item_of(a, repo, number)) {
                     Result.Ok(item) => item_text(item.render()),
                     Result.Err(e) => "GitHub did not answer: ${e}",
                 };
@@ -430,7 +536,7 @@ fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
             st.token = kept;
             st.source = "keychain";
         } else {
-            let from_gh = gh_token();
+            let from_gh = gh_token(st);
             if (from_gh != "") {
                 st.token = from_gh;
                 st.source = "gh";
@@ -444,7 +550,17 @@ fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
         }
         return;
     }
-    if (w.purpose == "forgot" || w.purpose == "saved" || w.purpose == "opened") {
+    // An editor older than ray/openExternal, ray/writeClipboard or
+    // ray/runInTerminal: what it would have done, said instead.
+    if (w.purpose == "opened" || w.purpose == "copied" || w.purpose == "terminal") {
+        if (failed) {
+            note("GitHub: this editor cannot do that for an extension; here it is: ${w.text}");
+        } else if (w.purpose == "copied") {
+            note("GitHub: copied ${w.text}");
+        }
+        return;
+    }
+    if (w.purpose == "forgot" || w.purpose == "saved") {
         if (failed) {
             note("GitHub: the editor would not do it");
         }
@@ -464,15 +580,16 @@ fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
             st,
             "ray/setSecret",
             json.obj().field("name", "token").field("value", token).render(),
-            Waiting { purpose: "saved" }
+            waiting("saved")
         );
         let events = st.events;
+        let api = api_of(st, token);
         let _f = spawn(fn() -> unit {
-            let said = match (api_get(token, "/user")) {
+            let said = match (api_get(api, "/user")) {
                 Result.Ok(me) => "GitHub: signed in as ${json.get_string(me, "login").unwrap_or("?")}",
                 Result.Err(e) => "GitHub: the token was kept, but GitHub says: ${e}",
             };
-            send(events, out_event(note_text(said)));
+            send(events, said_event(note_text(said), api));
         });
         refresh(st);
     } else if (w.purpose == "number") {
@@ -481,7 +598,8 @@ fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
             text = text.substring(1, text.len());
         }
         match (parse_int(text)) {
-            Option.Some(n) => open_item(st, "${n}"),
+            // GitHub takes /issues/N to the pull request when N is one.
+            Option.Some(n) => open_page(st, "${repo_url(st)}/issues/${n}"),
             Option.None => note("GitHub: ${text} is not a number"),
         }
     }
@@ -492,33 +610,226 @@ fn refresh(st: State) -> unit {
     st.checked_at = 0;
 }
 
-fn open_item(st: State, number: string) -> unit {
+// --- going to GitHub ---
+
+fn repo_url(st: State) -> string {
+    "${st.web}/${st.repo}"
+}
+
+fn open_page(st: State, url: string) -> unit {
     ask(
         st,
-        "ray/openSheet",
-        json.obj()
-            .field("sheet", "github.item")
-            .field("title", "#${number}")
-            .field("context", number)
-            .render(),
-        Waiting { purpose: "opened" }
+        "ray/openExternal",
+        json.obj().field("url", url).render(),
+        Waiting { purpose: "opened", text: url }
     );
 }
 
-// The GitHub CLI's token, when it is installed and signed in; "" otherwise.
-fn gh_token() -> string {
+// The same, as a fiber hands it to the loop: a request with no answer
+// awaited (an old editor's refusal is then not said).
+fn open_page_text(url: string) -> string {
+    "{\"jsonrpc\": \"2.0\", \"id\": \"open\", \"method\": \"ray/openExternal\", \"params\": ${json.obj().field("url", url).render()}}"
+}
+
+fn copy_link(st: State, url: string) -> unit {
+    ask(
+        st,
+        "ray/writeClipboard",
+        json.obj().field("text", url).render(),
+        Waiting { purpose: "copied", text: url }
+    );
+}
+
+fn open_create_pr(st: State, branch: string) -> unit {
+    if (branch == "") {
+        note("GitHub: no branch is checked out");
+        return;
+    }
+    open_page(st, "${repo_url(st)}/compare/${url_path(branch)}?expand=1")
+}
+
+// The branch's checks: the page of the commit GitHub has for it, or its
+// Actions when GitHub has none of it yet.
+fn checks_url(st: State, branch: string) -> string {
+    let sha = remote_sha(st.common, branch);
+    if (sha != "") {
+        "${repo_url(st)}/commit/${sha}/checks"
+    } else {
+        "${repo_url(st)}/actions"
+    }
+}
+
+// A row of the panel clicked (arg ""), or one of its actions.
+fn on_node(st: State, node: string, arg: string) -> unit {
+    let base = repo_url(st);
+    let branch = branch_of(st.gitdir);
+    var url = "";
+    if (node == "repo") {
+        url = if (arg == "pulls" || arg == "issues" || arg == "actions" || arg == "releases") {
+            "${base}/${arg}"
+        } else {
+            base
+        };
+    } else if (node == "branch" || node == "create") {
+        if (arg == "checks") {
+            url = checks_url(st, branch);
+        } else {
+            open_create_pr(st, branch);
+            return;
+        }
+    } else if (node.starts_with(PULL_NODE)) {
+        let n = node.substring(PULL_NODE.len(), node.len());
+        if (arg == "checkout") {
+            checkout(st, n);
+            return;
+        }
+        url = if (arg == "checks" || arg == "files") {
+            "${base}/pull/${n}/${arg}"
+        } else {
+            "${base}/pull/${n}"
+        };
+    } else if (node.starts_with(ISSUE_NODE)) {
+        url = "${base}/issues/${node.substring(ISSUE_NODE.len(), node.len())}";
+    } else if (node.starts_with(CHECK_NODE)) {
+        url = node.substring(CHECK_NODE.len(), node.len());
+    } else if (node == "signin") {
+        ask(
+            st,
+            "ray/input",
+            json.obj()
+                .field("title", "GitHub token")
+                .field("prompt", "A personal access token (classic: repo scope; fine-grained: issues, pull requests, checks and contents, read-only)")
+                .field("password", true)
+                .render(),
+            waiting("sign_in")
+        );
+        return;
+    }
+    if (url == "") {
+        return;
+    }
+    if (arg == "copy") {
+        copy_link(st, url);
+    } else {
+        open_page(st, url);
+    }
+}
+
+// A pull request's branch, checked out in a terminal of the editor: by the
+// GitHub CLI when there is one, else by git (fetched as pr-N).
+fn checkout(st: State, n: string) -> unit {
+    let gh = gh_program(st);
+    var command: [string] = [];
+    if (gh != "") {
+        command = [gh, "pr", "checkout", n];
+    } else if (is_windows()) {
+        note("GitHub: checking a pull request out needs the GitHub CLI (gh) here");
+        return;
+    } else {
+        command = ["sh", "-c", "git fetch origin pull/${n}/head:pr-${n} && git switch pr-${n}"];
+    }
+    var words = json.arr();
+    for w in command {
+        words = words.item(w);
+    }
+    ask(
+        st,
+        "ray/runInTerminal",
+        json.obj().field("command", words).field("name", "#${n}").render(),
+        Waiting { purpose: "terminal", text: command.join(" ") }
+    );
+}
+
+fn is_windows() -> bool {
+    env("OS").unwrap_or("") == "Windows_NT"
+}
+
+// The page of a file of the context (a tab, the side bar, the editor), at
+// the lines selected: pinned to the commit GitHub has of the branch, so the
+// link keeps pointing at these lines; "" for a file outside the repository.
+fn place_of(st: State, context: json.Json) -> string {
+    let path = json.get_string(context, "path").unwrap_or("").replace("\\", "/");
+    let root = st.folder.replace("\\", "/");
+    if (path == "" || root == "" || !path.starts_with("${root}/")) {
+        return "";
+    }
+    let rel = path.substring(root.len() + 1, path.len());
+    let branch = branch_of(st.gitdir);
+    let sha = remote_sha(st.common, branch);
+    let at = if (sha != "") { sha } else if (branch != "") { url_path(branch) } else { "HEAD" };
+    "${repo_url(st)}/blob/${at}/${url_path(rel)}${lines_anchor(context)}"
+}
+
+// "#L4" or "#L4-L9" for the selection's lines (a whole last line's end, at
+// the next line's start, is not one more); "" with no selection.
+pub fn lines_anchor(context: json.Json) -> string {
+    let sel = match (json.member(context, "selection")) {
+        Option.Some(v) => v,
+        Option.None => {
+            return "";
+        },
+    };
+    let start = json.member(sel, "start").unwrap_or(json.Json.JNull);
+    let end = json.member(sel, "end").unwrap_or(start);
+    let first = json.get_int(start, "line").unwrap_or(-1);
+    var last = json.get_int(end, "line").unwrap_or(first);
+    if (last > first && json.get_int(end, "character").unwrap_or(1) == 0) {
+        last = last - 1;
+    }
+    if (first < 0) {
+        ""
+    } else if (last <= first) {
+        "#L${first + 1}"
+    } else {
+        "#L${first + 1}-L${last + 1}"
+    }
+}
+
+fn selection_text(context: json.Json) -> string {
+    json.get_string(json.member(context, "selection").unwrap_or(json.Json.JNull), "text")
+        .unwrap_or("")
+}
+
+fn clipped(text: string, most: int) -> string {
+    if (text.len() <= most) { text } else { text.substring(0, most) + "\n…" }
+}
+
+// The commit "origin" has of a branch (refs/remotes/origin/<branch>, loose or
+// packed); "" when the branch is not on GitHub yet.
+pub fn remote_sha(common: string, branch: string) -> string {
+    if (common == "" || branch == "") {
+        return "";
+    }
+    let name = "refs/remotes/origin/${branch}";
+    let loose = fs.read_file("${common}/${name}").unwrap_or("").trim();
+    if (loose.len() >= 40) {
+        return loose.substring(0, 40);
+    }
+    for line in fs.read_file("${common}/packed-refs").unwrap_or("").split("\n") {
+        let parts = line.trim().split(" ");
+        if (parts.len() == 2 && parts[1] == name && parts[0].len() >= 40) {
+            return parts[0];
+        }
+    }
+    ""
+}
+
+// The GitHub CLI's place, looked for once; "" when it is not installed.
+fn gh_program(st: State) -> string {
+    if (st.gh != "-") {
+        return st.gh;
+    }
+    st.gh = "";
     for place in GH_PLACES {
         if (place.contains("/") && !fs.is_file(place)) {
             continue;
         }
-        match (process.cmd(place, ["auth", "token"]).timeout_ms(3000).run()) {
+        match (process.cmd(place, ["--version"]).timeout_ms(3000).run()) {
             Result.Ok(out) => {
                 match (out.exit) {
                     process.Exit.Code(0) => {
-                        let token = from_utf8(out.stdout).unwrap_or("").trim();
-                        if (token != "") {
-                            return token;
-                        }
+                        st.gh = place;
+                        return place;
                     },
                     _ => { },
                 }
@@ -529,13 +840,45 @@ fn gh_token() -> string {
     ""
 }
 
+// The GitHub CLI's token, when it is installed and signed in; "" otherwise.
+fn gh_token(st: State) -> string {
+    let gh = gh_program(st);
+    if (gh == "") {
+        return "";
+    }
+    match (process.cmd(gh, ["auth", "token"]).timeout_ms(3000).run()) {
+        Result.Ok(out) => {
+            match (out.exit) {
+                process.Exit.Code(0) => from_utf8(out.stdout).unwrap_or("").trim(),
+                _ => "",
+            }
+        },
+        Result.Err(_e) => "",
+    }
+}
+
 // --- the repository ---
+
+// github.url: GitHub's pages, github.com's or an Enterprise server's (its API
+// is then under /api/v3).
+fn take_settings(st: State, settings: json.Json) -> unit {
+    var web = json.get_string(settings, "github.url").unwrap_or("").trim();
+    while (web.ends_with("/")) {
+        web = web.substring(0, web.len() - 1);
+    }
+    if (!(web.starts_with("https://") || web.starts_with("http://"))) {
+        web = WEB;
+    }
+    st.web = web;
+    st.api = if (web == WEB) { API } else { "${web}/api/v3" };
+}
 
 // The folder's repository: its git directory (a worktree's .git is a file
 // naming it), and "owner/name" from the "origin" remote when it is GitHub's.
 fn find_repo(st: State) -> unit {
     st.repo = "";
     st.gitdir = "";
+    st.common = "";
     if (st.folder == "") {
         return;
     }
@@ -565,8 +908,9 @@ fn find_repo(st: State) -> unit {
             "${gitdir}/${named_common}"
         };
     }
+    st.common = common;
     let config = fs.read_file("${common}/config").unwrap_or("");
-    st.repo = github_repo(origin_url(config));
+    st.repo = github_repo(origin_url(config), host_of(st.web));
 }
 
 // The url of [remote "origin"] in a git config.
@@ -588,16 +932,22 @@ pub fn origin_url(config: string) -> string {
     ""
 }
 
-// "owner/name" from a GitHub remote URL (https, ssh or scp-like); "" for one
-// that is not GitHub's.
-pub fn github_repo(url: string) -> string {
+// The host (and port) of a URL: "github.com".
+pub fn host_of(url: string) -> string {
+    let rest = if (url.contains("://")) { url.split("://")[1] } else { url };
+    rest.split("/")[0]
+}
+
+// "owner/name" from a remote URL on that host (https, ssh or scp-like); ""
+// for one that is not.
+pub fn github_repo(url: string, host: string) -> string {
     var rest = "";
     for prefix in [
-        "https://github.com/",
-        "http://github.com/",
-        "git@github.com:",
-        "ssh://git@github.com/",
-        "git://github.com/"
+        "https://${host}/",
+        "http://${host}/",
+        "git@${host}:",
+        "ssh://git@${host}/",
+        "git://${host}/"
     ] {
         if (url.starts_with(prefix)) {
             rest = url.substring(prefix.len(), url.len());
@@ -605,9 +955,9 @@ pub fn github_repo(url: string) -> string {
     }
     if (rest == "") {
         // https://user@github.com/owner/name
-        let at = url.index_of("@github.com/").unwrap_or(-1);
+        let at = url.index_of("@${host}/").unwrap_or(-1);
         if (url.starts_with("https://") && at >= 0) {
-            rest = url.substring(at + "@github.com/".len(), url.len());
+            rest = url.substring(at + "@${host}/".len(), url.len());
         }
     }
     if (rest.ends_with("/")) {
@@ -646,7 +996,48 @@ fn no_repo_text(st: State) -> string {
 
 // --- the API ---
 
-fn api_get(token: string, path: string) -> Result<json.Json, string> {
+// A copy of what is known, for a fiber to ask GitHub with.
+fn api_of(st: State, token: string) -> Api {
+    var known: Map<string, Cached> = Map.new();
+    for k in st.cache.keys() {
+        match (st.cache.get(k)) {
+            Option.Some(c) => known.insert(k, c),
+            Option.None => { },
+        }
+    }
+    Api {
+        base: st.api,
+        token: token,
+        known: known,
+        learned: Map.new(),
+        limited_until: st.limited_until
+    }
+}
+
+// What a fiber learned, kept by the loop: the new answers (all let go when
+// there are too many: they are only worth a 304), and a spent limit.
+fn keep_learned(st: State, api: Api) -> unit {
+    for k in api.learned.keys() {
+        match (api.learned.get(k)) {
+            Option.Some(c) => {
+                if (st.cache.keys().len() >= CACHE_MAX) {
+                    st.cache = Map.new();
+                }
+                st.cache.insert(k, c);
+            },
+            Option.None => { },
+        }
+    }
+    if (api.limited_until > st.limited_until) {
+        st.limited_until = api.limited_until;
+    }
+}
+
+fn api_get(api: Api, path: string) -> Result<json.Json, string> {
+    if (time.now() < api.limited_until) {
+        return Result.Err(limit_text(api));
+    }
+    let token = api.token;
     var headers: Map<string, string> = Map.new();
     headers.insert("Accept", "application/vnd.github+json");
     headers.insert("X-GitHub-Api-Version", "2022-11-28");
@@ -654,11 +1045,39 @@ fn api_get(token: string, path: string) -> Result<json.Json, string> {
     if (token != "") {
         headers.insert("Authorization", "Bearer ${token}");
     }
+    // Asked before: unchanged, GitHub answers 304 and does not count it.
+    // The ETag is the token's: another token may see another answer.
+    let key = "${token}\u{1}${path}";
+    let known = api.known.get(key);
+    match (known) {
+        Option.Some(c) => headers.insert("If-None-Match", c.etag),
+        Option.None => { },
+    }
     let nothing: [int] = [];
-    let r = http.request_bytes("GET", "${API}${path}", bytes_of(nothing), headers, TIMEOUT_MS)?;
+    let r = http.request_bytes(
+        "GET",
+        "${api.base}${path}",
+        bytes_of(nothing),
+        headers,
+        TIMEOUT_MS
+    )?;
+    if (r.status == 304) {
+        match (known) {
+            Option.Some(c) => {
+                return Result.Ok(json.parse(c.body).unwrap_or(json.Json.JNull));
+            },
+            Option.None => { },
+        }
+    }
     let text = from_utf8(r.body).unwrap_or("");
     let body = json.parse(text).unwrap_or(json.Json.JNull);
     if (r.status >= 200 && r.status < 300) {
+        let etag = http.header(r, "etag").unwrap_or("");
+        if (etag != "") {
+            let fresh = Cached { etag: etag, body: text };
+            api.known.insert(key, fresh);
+            api.learned.insert(key, fresh);
+        }
         return Result.Ok(body);
     }
     let said = json.get_string(body, "message").unwrap_or("HTTP ${r.status}");
@@ -667,8 +1086,10 @@ fn api_get(token: string, path: string) -> Result<json.Json, string> {
         return Result.Err("GitHub refused the token (${said}): GitHub: Sign In with a Token…");
     }
     if ((r.status == 403 || r.status == 429) && remaining == "0") {
-        let hint = if (token == "") { "; signed in, the limit is higher" } else { "" };
-        return Result.Err("GitHub's rate limit is spent for now${hint}");
+        // Seconds since the epoch; a minute from now when GitHub does not say.
+        let reset = parse_int(http.header(r, "x-ratelimit-reset").unwrap_or("")).unwrap_or(0);
+        api.limited_until = if (reset > 0) { reset * 1000 } else { time.now() + 60000 };
+        return Result.Err(limit_text(api));
     }
     if (r.status == 404 && token == "") {
         return Result.Err(
@@ -678,18 +1099,31 @@ fn api_get(token: string, path: string) -> Result<json.Json, string> {
     Result.Err("${said} (HTTP ${r.status})")
 }
 
-fn checks_of(token: string, repo: string, branch: string) -> Result<[Check], string> {
-    if (branch == "") {
-        return Result.Err("no branch is checked out");
+// "GitHub's rate limit is spent until 23:39", in the reader's time.
+pub fn limit_text(api: Api) -> string {
+    let at = time.to_local(api.limited_until);
+    let hint = if (api.token == "") { "; signed in, the limit is higher" } else { "" };
+    "GitHub's rate limit is spent until ${two(at.hour)}:${two(at.minute)}${hint}"
+}
+
+fn two(n: int) -> string {
+    if (n < 10) { "0${n}" } else { "${n}" }
+}
+
+// The checks of a commit (a sha, or a ref GitHub knows).
+fn checks_of(api: Api, repo: string, commit: string) -> Result<[Check], string> {
+    if (commit == "") {
+        return Result.Err("this branch is not on GitHub yet");
     }
-    let got = api_get(token, "/repos/${repo}/commits/${url_part(branch)}/check-runs?per_page=100")?;
+    let got = api_get(api, "/repos/${repo}/commits/${url_part(commit)}/check-runs?per_page=100")?;
     var out: [Check] = [];
     for run in json.get_array(got, "check_runs").unwrap_or([]) {
         out.push(
             Check {
                 name: json.get_string(run, "name").unwrap_or(""),
                 status: json.get_string(run, "status").unwrap_or(""),
-                conclusion: json.get_string(run, "conclusion").unwrap_or("")
+                conclusion: json.get_string(run, "conclusion").unwrap_or(""),
+                url: json.get_string(run, "html_url").unwrap_or("")
             }
         );
     }
@@ -733,12 +1167,13 @@ fn check_fields(checks: [Check]) -> json.Arr {
 fn look_at_checks(st: State) -> unit {
     st.checking = true;
     st.checked_at = time.now();
-    let token = st.token;
+    let api = api_of(st, st.token);
     let repo = st.repo;
     let branch = branch_of(st.gitdir);
+    let pushed = remote_sha(st.common, branch);
     let events = st.events;
     let _f = spawn(fn() -> unit {
-        let text = match (checks_of(token, repo, branch)) {
+        let text = match (checks_of(api, repo, pushed)) {
             Result.Ok(checks) => checks_summary(checks),
             Result.Err(_e) => "",
         };
@@ -753,50 +1188,228 @@ fn look_at_checks(st: State) -> unit {
                 input: Option.None,
                 answer: Option.None,
                 out: Option.Some(notification("ray/setStatus", params)),
-                checked: true
+                checked: true,
+                api: Option.Some(api)
             }
         );
     });
 }
 
+// The panel's first level, known without asking GitHub.
+fn top_nodes(st: State, branch: string) -> json.Arr {
+    let pages = json.arr()
+        .item(action("open", "Open on GitHub", "open", true))
+        .item(action("copy", "Copy Link", "copy", true))
+        .item(action("pulls", "Pull Requests", "", false))
+        .item(action("issues", "Issues", "", false))
+        .item(action("actions", "Actions", "", false))
+        .item(action("releases", "Releases", "", false));
+    var nodes = json.arr()
+        .item(json.obj()
+        .field("id", "repo")
+        .field("label", st.repo)
+        .field("detail", host_of(st.web))
+        .field("command", "github.open_item")
+        .field("actions", pages));
+    if (branch != "") {
+        // Not pushed yet: GitHub has nothing of it to compare or check.
+        let pushed = remote_sha(st.common, branch) != "";
+        nodes = nodes.item(json.obj()
+            .field("id", "branch")
+            .field("label", branch)
+            .field("detail", if (pushed) { "this branch" } else { "this branch · not on GitHub" })
+            .field("expandable", true)
+            .field("actions", if (pushed) {
+            json.arr()
+                .item(action("create", "Create a Pull Request on GitHub", "add", true))
+                .item(action("checks", "Its Checks on GitHub", "open", false))
+        } else {
+            json.arr()
+        }));
+    }
+    for g in [
+        ("mine", "My Pull Requests"),
+        ("review", "Review Requested"),
+        ("assigned", "Issues Assigned to Me"),
+        ("pulls", "Open Pull Requests"),
+        ("issues", "Open Issues")
+    ] {
+        nodes = nodes.item(json.obj()
+            .field("id", g.0)
+            .field("label", g.1)
+            .field("expandable", true));
+    }
+    nodes
+}
+
+// One of a row's actions, run as github.open_item with its arg.
+fn action(arg: string, title: string, icon: string, inline: bool) -> json.Obj {
+    var a = json.obj().field("command", "github.open_item").field("arg", arg).field("title", title);
+    if (icon != "") {
+        a = a.field("icon", icon);
+    }
+    if (inline) {
+        a = a.field("inline", true);
+    }
+    a
+}
+
+fn item_row(it: json.Json, pull: bool) -> json.Obj {
+    let n = json.get_int(it, "number").unwrap_or(0);
+    let draft = if (json.get_bool(it, "draft").unwrap_or(false)) { " · draft" } else { "" };
+    var actions = json.arr()
+        .item(action("open", "Open on GitHub", "open", true))
+        .item(action("copy", "Copy Link", "copy", true));
+    if (pull) {
+        actions = actions
+            .item(action("checkout", "Check It Out", "terminal", true))
+            .item(action("files", "Its Changes on GitHub", "", false))
+            .item(action("checks", "Its Checks on GitHub", "", false));
+    }
+    json.obj()
+        .field("id", "${if (pull) { PULL_NODE } else { ISSUE_NODE }}${n}")
+        .field("label", "#${n} ${json.get_string(it, "title").unwrap_or("")}")
+        .field("detail", "${login_of(it)}${draft}")
+        .field("command", "github.open_item")
+        .field("actions", actions)
+}
+
+fn check_row(c: Check) -> json.Obj {
+    let mark = if (c.conclusion == "") {
+        "●"
+    } else if (FAILED.contains(c.conclusion)) {
+        "✗"
+    } else {
+        "✓"
+    };
+    var row = json.obj()
+        .field("id", "${CHECK_NODE}${c.url}")
+        .field("label", "${mark} ${c.name}")
+        .field("detail", if (c.conclusion == "") { c.status } else { c.conclusion });
+    if (c.url != "") {
+        row = row
+            .field("command", "github.open_item")
+            .field("actions", json.arr()
+            .item(action("open", "Open on GitHub", "open", true))
+            .item(action("copy", "Copy Link", "copy", false)));
+    }
+    row
+}
+
+// The open pull requests whose branch is this one: (number, title).
+fn branch_pulls(api: Api, repo: string, branch: string) -> Result<[(int, json.Json)], string> {
+    let owner = repo.split("/")[0];
+    var out: [(int, json.Json)] = [];
+    for pr in json.as_array(api_get(api, "/repos/${repo}/pulls?state=open&head=${url_part("${owner}:${branch}")}")?)
+        .unwrap_or([]) {
+        out.push((json.get_int(pr, "number").unwrap_or(0), pr));
+    }
+    Result.Ok(out)
+}
+
+// GitHub's search, for the groups that are about the reader (@me).
+fn searched(api: Api, repo: string, query: string) -> Result<[json.Json], string> {
+    let got = api_get(
+        api,
+        "/search/issues?q=${url_part("repo:${repo} ${query}")}&sort=updated&per_page=30"
+    )?;
+    Result.Ok(json.get_array(got, "items").unwrap_or([]))
+}
+
 fn tree_children(
-    token: string,
+    api: Api,
     repo: string,
     branch: string,
-    node: string
+    pushed: string,
+    node: string,
+    signed_in: bool
 ) -> Result<json.Arr, string> {
     var nodes = json.arr();
-    if (node == "pulls") {
-        for pr in json.as_array(api_get(token, "/repos/${repo}/pulls?state=open&per_page=50")?)
-            .unwrap_or([]) {
-            let n = json.get_int(pr, "number").unwrap_or(0);
-            let draft = if (json.get_bool(pr, "draft").unwrap_or(false)) { " · draft" } else { "" };
+    // How many there are: none is said as a row, not left blank.
+    var count = 0;
+    if (node == "branch") {
+        if (pushed == "") {
+            return Result.Ok(json.arr()
+                .item(json.obj()
+                .field("id", "none${SEP}branch")
+                .field("label", "This branch is not on GitHub yet: push it first")));
+        }
+        for found in branch_pulls(api, repo, branch)? {
+            nodes = nodes.item(item_row(found.1, true));
+            count = count + 1;
+        }
+        if (count == 0) {
             nodes = nodes.item(json.obj()
-                .field("id", "${ITEM_NODE}${n}")
-                .field("label", "#${n} ${json.get_string(pr, "title").unwrap_or("")}")
-                .field("detail", "${login_of(pr)}${draft}")
+                .field("id", "create")
+                .field("label", "No pull request yet: create one on GitHub")
                 .field("command", "github.open_item"));
         }
+        // The checks of the commit GitHub has; their failing to come does
+        // not take the pull request with them.
+        match (checks_of(api, repo, pushed)) {
+            Result.Ok(checks) => {
+                for c in checks {
+                    nodes = nodes.item(check_row(c));
+                }
+            },
+            Result.Err(e) => {
+                nodes = nodes.item(json.obj()
+                    .field("id", "none${SEP}checks")
+                    .field("label", "Its checks did not come: ${e}"));
+            },
+        }
+        return Result.Ok(nodes);
+    }
+    if (node == "mine" || node == "review" || node == "assigned") {
+        if (!signed_in) {
+            return Result.Ok(json.arr()
+                .item(json.obj()
+                .field("id", "signin")
+                .field("label", "Sign in to see yours")
+                .field("command", "github.open_item")));
+        }
+        let query = if (node == "mine") {
+            "is:pr is:open author:@me"
+        } else if (node == "review") {
+            "is:pr is:open review-requested:@me"
+        } else {
+            "is:issue is:open assignee:@me"
+        };
+        for it in searched(api, repo, query)? {
+            nodes = nodes.item(item_row(it, node != "assigned"));
+            count = count + 1;
+        }
+    } else if (node == "pulls") {
+        for pr in json.as_array(api_get(api, "/repos/${repo}/pulls?state=open&per_page=50")?)
+            .unwrap_or([]) {
+            nodes = nodes.item(item_row(pr, true));
+            count = count + 1;
+        }
     } else if (node == "issues") {
-        for it in json.as_array(api_get(token, "/repos/${repo}/issues?state=open&per_page=50")?)
+        for it in json.as_array(api_get(api, "/repos/${repo}/issues?state=open&per_page=50")?)
             .unwrap_or([]) {
             if (json.member(it, "pull_request").is_some()) {
                 continue;
             }
-            let n = json.get_int(it, "number").unwrap_or(0);
-            nodes = nodes.item(json.obj()
-                .field("id", "${ITEM_NODE}${n}")
-                .field("label", "#${n} ${json.get_string(it, "title").unwrap_or("")}")
-                .field("detail", login_of(it))
-                .field("command", "github.open_item"));
+            nodes = nodes.item(item_row(it, false));
+            count = count + 1;
         }
-    } else if (node == "checks") {
-        for c in checks_of(token, repo, branch)? {
-            nodes = nodes.item(json.obj()
-                .field("id", "check${SEP}${c.name}")
-                .field("label", c.name)
-                .field("detail", if (c.conclusion == "") { c.status } else { c.conclusion }));
-        }
+    }
+    if (count == 0) {
+        let none = if (node == "pulls") {
+            "No open pull requests"
+        } else if (node == "issues") {
+            "No open issues"
+        } else if (node == "mine") {
+            "None of yours is open"
+        } else if (node == "review") {
+            "No review is asked of you"
+        } else if (node == "assigned") {
+            "No open issue is assigned to you"
+        } else {
+            "Nothing here"
+        };
+        nodes = nodes.item(json.obj().field("id", "none${SEP}${node}").field("label", none));
     }
     Result.Ok(nodes)
 }
@@ -806,16 +1419,16 @@ fn login_of(j: json.Json) -> string {
 }
 
 // An issue or a pull request, whole, as the item sheet shows it.
-fn item_of(token: string, repo: string, number: int) -> Result<json.Obj, string> {
+fn item_of(api: Api, repo: string, number: int) -> Result<json.Obj, string> {
     if (repo == "") {
         return Result.Err("the open folder is not a GitHub repository");
     }
     if (number <= 0) {
         return Result.Err("no such number");
     }
-    let it = api_get(token, "/repos/${repo}/issues/${number}")?;
+    let it = api_get(api, "/repos/${repo}/issues/${number}")?;
     var comments = json.arr();
-    for c in json.as_array(api_get(token, "/repos/${repo}/issues/${number}/comments?per_page=100")?)
+    for c in json.as_array(api_get(api, "/repos/${repo}/issues/${number}/comments?per_page=100")?)
         .unwrap_or([]) {
         comments = comments.item(json.obj()
             .field("author", login_of(c))
@@ -838,7 +1451,7 @@ fn item_of(token: string, repo: string, number: int) -> Result<json.Obj, string>
         .field("comments", comments)
         .field("url", json.get_string(it, "html_url").unwrap_or(""));
     if (json.member(it, "pull_request").is_some()) {
-        let pr = api_get(token, "/repos/${repo}/pulls/${number}")?;
+        let pr = api_get(api, "/repos/${repo}/pulls/${number}")?;
         if (json.get_string(pr, "merged_at").unwrap_or("") != "") {
             state = "merged";
         }
@@ -846,7 +1459,7 @@ fn item_of(token: string, repo: string, number: int) -> Result<json.Obj, string>
         let base = json.member(pr, "base").unwrap_or(json.Json.JNull);
         let sha = json.get_string(head, "sha").unwrap_or("");
         var checks = json.arr();
-        match (api_get(token, "/repos/${repo}/commits/${sha}/check-runs?per_page=100")) {
+        match (api_get(api, "/repos/${repo}/commits/${sha}/check-runs?per_page=100")) {
             Result.Ok(got) => {
                 for run in json.get_array(got, "check_runs").unwrap_or([]) {
                     checks = checks.item(json.obj()
@@ -875,7 +1488,7 @@ fn item_of(token: string, repo: string, number: int) -> Result<json.Obj, string>
 
 // --- what is said to the agent ---
 
-fn list_text(token: string, repo: string, kind: string, state: string) -> Result<string, string> {
+fn list_text(api: Api, repo: string, kind: string, state: string) -> Result<string, string> {
     let which = if (state == "closed" || state == "all") { state } else { "open" };
     let path = if (kind == "pulls") {
         "/repos/${repo}/pulls?state=${which}&per_page=50"
@@ -883,7 +1496,7 @@ fn list_text(token: string, repo: string, kind: string, state: string) -> Result
         "/repos/${repo}/issues?state=${which}&per_page=50"
     };
     var lines: [string] = [];
-    for it in json.as_array(api_get(token, path)?).unwrap_or([]) {
+    for it in json.as_array(api_get(api, path)?).unwrap_or([]) {
         if (kind != "pulls" && json.member(it, "pull_request").is_some()) {
             continue;
         }
@@ -975,6 +1588,15 @@ fn url_part(text: string) -> string {
     out
 }
 
+// A path for a URL: each part escaped, the slashes kept.
+pub fn url_path(path: string) -> string {
+    var parts: [string] = [];
+    for part in path.split("/") {
+        parts.push(url_part(part));
+    }
+    parts.join("/")
+}
+
 fn hex2(b: int) -> string {
     let digits = "0123456789ABCDEF";
     digits.substring(b / 16, b / 16 + 1) + digits.substring(b % 16, b % 16 + 1)
@@ -982,19 +1604,26 @@ fn hex2(b: int) -> string {
 
 // --- jobs ---
 
-fn start_job(st: State, id: json.Json, title: string, work: fn() -> (string, bool)) -> unit {
+fn start_job(
+    st: State,
+    id: json.Json,
+    title: string,
+    api: Api,
+    work: fn(Api) -> (string, bool)
+) -> unit {
     let n = json.as_int(id).unwrap_or(-1);
     st.running.insert(n, Job { id: id, title: title, started: time.now(), said: 0 });
     let events = st.events;
     let _t = spawn(fn() -> unit {
-        let answer = work();
+        let answer = work(api);
         send(
             events,
             Event {
                 input: Option.None,
                 answer: Option.Some((n, answer.0, answer.1)),
                 out: Option.None,
-                checked: false
+                checked: false,
+                api: Option.Some(api)
             }
         );
     });
@@ -1075,7 +1704,24 @@ fn notification(method: string, params: string) -> string {
 }
 
 fn out_event(text: string) -> Event {
-    Event { input: Option.None, answer: Option.None, out: Option.Some(text), checked: false }
+    Event {
+        input: Option.None,
+        answer: Option.None,
+        out: Option.Some(text),
+        checked: false,
+        api: Option.None
+    }
+}
+
+// What a fiber says, with what it learned of GitHub.
+fn said_event(text: string, api: Api) -> Event {
+    Event {
+        input: Option.None,
+        answer: Option.None,
+        out: Option.Some(text),
+        checked: false,
+        api: Option.Some(api)
+    }
 }
 
 fn quoted(text: string) -> string {
