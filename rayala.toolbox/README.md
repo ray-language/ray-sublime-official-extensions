@@ -1,23 +1,11 @@
-# Color & Regex Tools
+# Regex Tools
 
-Two small tools: what a color is, and what a regular expression matches.
+What a regular expression matches, tried as you write it.
 
-## Colors
-
-- **On hover:** the pointer rested on a color shows a sample of it and the
-  same color written the three ways: `#ff8800`, `rgb(255, 136, 0)`,
-  `hsl(32, 100%, 50%)`. A see-through one is shown over a chequered ground.
-- **Convert:** *Color: Convert at the Caret* (also in the editor's menu)
-  offers the other two ways to write the color the caret is in, and
-  replaces it with the one chosen.
-- **What counts as a color:** `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`,
-  `rgb()`, `rgba()`, `hsl()` and `hsla()`, with commas or spaces and an
-  alpha after a comma or a `/`. Not the named ones (`red`, `rebeccapurple`),
-  nor `hwb()`, `lab()`, `oklch()` and the like.
-- **Where:** stylesheets, markup, scripts, JSON, YAML, TOML, Markdown,
-  themes and a few more by their ending (the list is in `extension.json`).
-
-The sample needs ray-sublime 0.1.27; on 0.1.26 the hover is the text alone.
+Colors used to be here too. Since ray-sublime 0.1.35 the editor has them
+itself — a swatch before each color, a picker, and every CSS way of writing
+one, `oklch()` and the rest included — so this extension keeps to regular
+expressions, and needs that version.
 
 ## Regex
 

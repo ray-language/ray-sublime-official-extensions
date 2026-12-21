@@ -1,11 +1,11 @@
 {
     "id": "rayala.toolbox",
-    "name": "Color & Regex Tools",
-    "version": "0.1.2",
+    "name": "Regex Tools",
+    "version": "0.2.0",
     "icon": "icon.png",
-    "description": "A color under the pointer shown and written as hex, rgb() and hsl(), and converted at the caret; a panel where a regular expression is tried against the selection or the file, its matches marked in the editor.",
-    "engines": { "ray-sublime": "^0.1.26" },
-    "activation": ["onPanel:toolbox.regex", "onCommand:toolbox.convert_color", "onHover"],
+    "description": "A panel where a regular expression is tried against the selection or the file, as you type, its matches listed with their groups and marked in the editor.",
+    "engines": { "ray-sublime": "^0.1.35" },
+    "activation": ["onPanel:toolbox.regex"],
     "events": ["selection", "change"],
     "permissions": ["process"],
     "service": {
@@ -20,47 +20,6 @@
         "dev": ["ray", "run", "server/toolbox.ray"]
     },
     "contributes": {
-        "panels": [{ "id": "toolbox.regex", "title": "Regex", "kind": "web", "html": "ui/regex.html" }],
-        "commands": [{ "id": "toolbox.convert_color", "title": "Color: Convert at the Caret", "run": "service" }],
-        "hovers": [
-            {
-                "files": [
-                    "*.css",
-                    "*.scss",
-                    "*.sass",
-                    "*.less",
-                    "*.styl",
-                    "*.html",
-                    "*.htm",
-                    "*.vue",
-                    "*.svelte",
-                    "*.astro",
-                    "*.js",
-                    "*.jsx",
-                    "*.ts",
-                    "*.tsx",
-                    "*.json",
-                    "*.jsonc",
-                    "*.svg",
-                    "*.xml",
-                    "*.md",
-                    "*.yaml",
-                    "*.yml",
-                    "*.toml",
-                    "*.py",
-                    "*.rb",
-                    "*.go",
-                    "*.rs",
-                    "*.swift",
-                    "*.kt",
-                    "*.dart",
-                    "*.ray",
-                    "*.sublime-color-scheme",
-                    "*.sublime-theme",
-                    "*.tmTheme"
-                ]
-            }
-        ],
-        "menus": { "editor_context": ["toolbox.convert_color"] }
+        "panels": [{ "id": "toolbox.regex", "title": "Regex", "kind": "web", "html": "ui/regex.html" }]
     }
 }
