@@ -1,6 +1,6 @@
 # PostgreSQL & MySQL
 
-Browse and query PostgreSQL and MySQL databases from ray-sublime.
+Browse and query PostgreSQL and MySQL databases from ray-sublime (0.1.37 or later).
 
 - **Databases: Add Connection…** asks for a URL —
   `postgres://user@host:5432/database` or `mysql://user@host:3306/database`,
@@ -17,6 +17,13 @@ Browse and query PostgreSQL and MySQL databases from ray-sublime.
   sorted by the server. In PostgreSQL each column's type is in its header's
   tooltip. A statement that takes more than a second shows in the status
   bar, with a × to cancel it.
+- **Completion and hover** in the query sheet: tables and views after `FROM`,
+  `JOIN`, `UPDATE` and `INTO`; a table's columns after its name or its alias
+  and a dot; elsewhere, the columns of the tables the statement names, with
+  their types, and keywords. Names are quoted where the database needs it.
+  Resting the pointer on a column shows its type, whether it may be null, its
+  default and whether it is in the primary key; on a table, its columns. The
+  columns of a subquery or of a `WITH` are not worked out.
 - **For the agent:** `sql_schema` (the tables and columns of a connection)
   and `sql_query` (the rows of one statement). Both read only, whatever the
   settings say.
@@ -29,6 +36,17 @@ that only reads (`SELECT`, `WITH`, `SHOW`, `EXPLAIN`, `DESCRIBE`, `TABLE`,
 `VALUES`), and it runs inside a read-only transaction, so a write hidden in a
 `WITH` is refused by the server. With `sql.read_only` off, a statement that
 writes answers with how many rows it changed.
+
+## How completion knows your schema
+
+The names and types of a connection's tables are read when a query sheet is
+opened on it, in one read-only query, and kept in memory: never on disk, and
+what you are typing is never sent to the server. They are read again after
+five minutes, after a statement that writes, and with **Databases: Refresh
+Completions**. If the server does not answer, the Output panel says so once,
+and it is tried again a minute later at the earliest. Of a database with more
+than 50,000 columns only the tables are read, and a table's columns when a
+statement first names it.
 
 ## Settings
 
@@ -46,7 +64,8 @@ after 10 s.
 
 ## Building and testing
 
-The service is `server/sql.ray`, a raylang project of its own with the `db`
+The service is `server/sql.ray` (with `server/lib/`, what reads a statement
+and makes the rows, tested by `make extension-tests` without a server), a raylang project of its own with the `db`
 package (`server/ray.toml`). `make example-extension` builds it for this
 machine. Its test runs against real servers:
 

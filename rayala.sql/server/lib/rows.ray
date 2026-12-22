@@ -1,0 +1,507 @@
+// What a place in a statement (lib/place) is answered with, out of a
+// connection's catalog: the rows of the completion list, and the hover card.
+
+import lib/place;
+
+pub struct Column {
+    name: string,
+    type_: string,
+    not_null: bool,
+    default: Option<string>,
+    key: bool,
+}
+
+pub struct Table {
+    schema: string,
+    name: string,
+    // "table" or "view".
+    kind: string,
+    columns: [Column],
+}
+
+pub struct Catalog {
+    engine: string,
+    // Where an unqualified name is looked for, in order: PostgreSQL's search
+    // path, MySQL's database.
+    path: [string],
+    tables: [Table],
+    // Whether the server has more than was read.
+    partial: bool,
+}
+
+pub struct Row {
+    label: string,
+    detail: string,
+    kind: string,
+    insert: string,
+}
+
+// The rows for a place, and whether there were more than are given.
+pub struct Answer {
+    rows: [Row],
+    more: bool,
+}
+
+pub const ROWS_MAX: int = 200;
+
+const HOVER_COLUMNS: int = 30;
+
+const KEYWORDS: [string] = [
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "JOIN",
+    "LEFT JOIN",
+    "INNER JOIN",
+    "RIGHT JOIN",
+    "FULL JOIN",
+    "CROSS JOIN",
+    "ON",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "EXISTS",
+    "BETWEEN",
+    "LIKE",
+    "IS NULL",
+    "IS NOT NULL",
+    "NULL",
+    "GROUP BY",
+    "ORDER BY",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "ASC",
+    "DESC",
+    "DISTINCT",
+    "AS",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "UNION",
+    "UNION ALL",
+    "INTERSECT",
+    "EXCEPT",
+    "WITH",
+    "VALUES",
+    "INSERT INTO",
+    "UPDATE",
+    "SET",
+    "DELETE FROM",
+    "CREATE TABLE",
+    "ALTER TABLE",
+    "DROP TABLE",
+    "EXPLAIN",
+    "USING",
+    "OVER",
+    "PARTITION BY",
+    "BY",
+    "TRUE",
+    "FALSE",
+    "CAST",
+    "COALESCE",
+    "COUNT",
+    "SUM",
+    "AVG",
+    "MIN",
+    "MAX",
+    "SHOW"
+];
+
+const PG_KEYWORDS: [string] = ["ILIKE", "RETURNING", "LATERAL", "FILTER"];
+
+fn same(a: string, b: string) -> bool {
+    a.to_lower() == b.to_lower()
+}
+
+// The tables in the rows the server's catalog gives, one per column, in the
+// tables' order: schema, table, whether it is a view, column (NULL for a
+// table with none), type, not null, default, in the primary key — the three
+// questions answered "1" or "0".
+pub fn tables_of(read: [[Option<string>]]) -> [Table] {
+    var out: [Table] = [];
+    for r in read {
+        let schema = r[0].unwrap_or("");
+        let name = r[1].unwrap_or("");
+        let last = out.len() - 1;
+        if (last < 0 || out[last].name != name || out[last].schema != schema) {
+            out.push(
+                Table {
+                    schema: schema,
+                    name: name,
+                    kind: if (r[2].unwrap_or("") == "1") { "view" } else { "table" },
+                    columns: []
+                }
+            );
+        }
+        match (r[3]) {
+            Option.Some(column) => out[out.len() - 1].columns.push(
+                Column {
+                    name: column,
+                    type_: r[4].unwrap_or(""),
+                    not_null: r[5].unwrap_or("") == "1",
+                    default: r[6],
+                    key: r[7].unwrap_or("") == "1"
+                }
+            ),
+            Option.None => { },
+        }
+    }
+    out
+}
+
+// The tables a place speaks of whose columns a partial catalog lacks.
+pub fn unread(c: Catalog, p: place.Place) -> [Table] {
+    var out: [Table] = [];
+    if (!c.partial) {
+        return out;
+    }
+    for r in p.refs {
+        match (table_of(c, p, r)) {
+            Option.Some(t) => if (t.columns.len() == 0) {
+                out.push(t);
+            },
+            Option.None => { },
+        }
+    }
+    out
+}
+
+// A table by its name: as spelled, else whatever its case. Without a schema
+// it is looked for along the path.
+pub fn find_table(c: Catalog, schema: string, name: string) -> Option<Table> {
+    let where_ = if (schema == "") { c.path } else { [schema] };
+    for s in where_ {
+        var folded: Option<Table> = Option.None;
+        for t in c.tables {
+            if (same(t.name, name) && same(t.schema, s)) {
+                if (t.name == name) {
+                    return Option.Some(t);
+                }
+                folded = Option.Some(t);
+            }
+        }
+        if (folded.is_some()) {
+            return folded;
+        }
+    }
+    Option.None
+}
+
+// A name as it is written in a statement: quoted only where it must be.
+pub fn written(engine: string, name: string) -> string {
+    var plain = name != "" && !place.RESERVED.contains(name.to_lower());
+    var first = true;
+    for c in name.chars() {
+        let low = (c >= 'a' && c <= 'z') || c == '_';
+        let digit = c >= '0' && c <= '9';
+        // PostgreSQL folds what is not quoted to lower case.
+        let upper = engine == "mysql" && c >= 'A' && c <= 'Z';
+        if (!(low || upper || (digit && !first))) {
+            plain = false;
+        }
+        first = false;
+    }
+    if (plain) {
+        name
+    } else if (engine == "mysql") {
+        "`${name.replace("`", "``")}`"
+    } else {
+        "\"${name.replace("\"", "\"\"")}\""
+    }
+}
+
+fn is_cte(p: place.Place, r: place.Ref) -> bool {
+    if (r.schema != "") {
+        return false;
+    }
+    for name in p.ctes {
+        if (same(name, r.table)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn table_of(c: Catalog, p: place.Place, r: place.Ref) -> Option<Table> {
+    if (r.table == "" || is_cte(p, r)) { Option.None } else { find_table(c, r.schema, r.table) }
+}
+
+fn name_of(r: place.Ref) -> string {
+    if (r.alias != "") { r.alias } else { r.table }
+}
+
+// The table a qualifier stands for: one the statement names (an alias hides
+// the table's own name), or schema.table written in full. None as well for a
+// subquery or a WITH, whose columns are not known.
+fn qualified(c: Catalog, p: place.Place, parts: [string]) -> Option<Table> {
+    let last = parts[parts.len() - 1];
+    if (parts.len() > 1) {
+        return find_table(c, parts[parts.len() - 2], last);
+    }
+    for r in p.refs {
+        if (same(name_of(r), last)) {
+            return table_of(c, p, r);
+        }
+    }
+    Option.None
+}
+
+fn key_mark(col: Column) -> string {
+    if (col.key) { " · pk" } else { "" }
+}
+
+fn keyword_rows(engine: string, prefix: string) -> [Row] {
+    let lower = prefix != "" && prefix.substring(0, 1) == prefix.substring(0, 1).to_lower();
+    var out: [Row] = [];
+    for word in KEYWORDS + if (engine == "postgres") { PG_KEYWORDS } else { [] } {
+        let said = if (lower) { word.to_lower() } else { word };
+        out.push(Row { label: said, detail: "", kind: "keyword", insert: said });
+    }
+    out
+}
+
+fn table_rows(c: Catalog, p: place.Place) -> [Row] {
+    var out: [Row] = [];
+    if (p.qualifier.len() > 0) {
+        let schema = p.qualifier[p.qualifier.len() - 1];
+        for t in c.tables {
+            if (same(t.schema, schema)) {
+                out.push(
+                    Row {
+                        label: t.name,
+                        detail: t.kind,
+                        kind: "type",
+                        insert: written(c.engine, t.name)
+                    }
+                );
+            }
+        }
+        return out;
+    }
+    for name in p.ctes {
+        out.push(
+            Row { label: name, detail: "with", kind: "type", insert: written(c.engine, name) }
+        );
+    }
+    var others: [Row] = [];
+    var schemas: [string] = [];
+    for t in c.tables {
+        if (!schemas.contains(t.schema)) {
+            schemas.push(t.schema);
+        }
+        let name = written(c.engine, t.name);
+        if (c.path.contains(t.schema)) {
+            out.push(Row { label: t.name, detail: t.kind, kind: "type", insert: name });
+        } else {
+            others.push(
+                Row {
+                    label: t.name,
+                    detail: "${t.kind} · ${t.schema}",
+                    kind: "type",
+                    insert: "${written(c.engine, t.schema)}.${name}"
+                }
+            );
+        }
+    }
+    for s in schemas {
+        out.push(Row { label: s, detail: "schema", kind: "type", insert: written(c.engine, s) });
+    }
+    out + others
+}
+
+fn column_rows(c: Catalog, t: Table) -> [Row] {
+    var out: [Row] = [];
+    for col in t.columns {
+        out.push(
+            Row {
+                label: col.name,
+                detail: "${col.type_}${key_mark(col)}",
+                kind: "property",
+                insert: written(c.engine, col.name)
+            }
+        );
+    }
+    out
+}
+
+// The columns of every table in scope, each with its table when there are
+// several, and qualified when two of them have it; then the tables' names,
+// to write a qualifier with.
+fn any_rows(c: Catalog, p: place.Place) -> [Row] {
+    var found: [(string, Table)] = [];
+    var times: Map<string, int> = Map.new();
+    for r in p.refs {
+        match (table_of(c, p, r)) {
+            Option.Some(t) => {
+                found.push((name_of(r), t));
+                for col in t.columns {
+                    let k = col.name.to_lower();
+                    times.insert(k, times.get(k).unwrap_or(0) + 1);
+                }
+            },
+            Option.None => { },
+        }
+    }
+    var out: [Row] = [];
+    for pair in found {
+        for col in pair.1.columns {
+            let name = written(c.engine, col.name);
+            let shared = times.get(col.name.to_lower()).unwrap_or(0) > 1;
+            out.push(
+                Row {
+                    label: col.name,
+                    detail: "${col.type_}${key_mark(col)}${if (found.len() > 1) { " · ${pair.0}" } else { "" }}",
+                    kind: "property",
+                    insert: if (shared) { "${written(c.engine, pair.0)}.${name}" } else { name }
+                }
+            );
+        }
+    }
+    for r in p.refs {
+        let name = name_of(r);
+        out.push(
+            Row {
+                label: name,
+                detail: if (r.alias != "" && r.table != "") { r.table } else { "" },
+                kind: "variable",
+                insert: written(c.engine, name)
+            }
+        );
+    }
+    out
+}
+
+// The rows for a place. Without a catalog (not read yet, or no server) only
+// the keywords can be offered.
+pub fn rows(p: place.Place, catalog: Option<Catalog>, engine: string) -> Answer {
+    var out: [Row] = [];
+    match (catalog) {
+        Option.Some(c) => {
+            if (p.kind == "table") {
+                out = table_rows(c, p);
+            } else if (p.kind == "column") {
+                match (qualified(c, p, p.qualifier)) {
+                    Option.Some(t) => {
+                        out = column_rows(c, t);
+                    },
+                    Option.None => { },
+                }
+            } else if (p.kind == "any") {
+                out = any_rows(c, p);
+            }
+        },
+        Option.None => { },
+    }
+    if (p.kind == "any" || p.kind == "keyword") {
+        out = out + keyword_rows(engine, p.prefix);
+    }
+    bounded(out, p.prefix)
+}
+
+// At most ROWS_MAX: those that start with what is typed first.
+fn bounded(all: [Row], prefix: string) -> Answer {
+    if (all.len() <= ROWS_MAX) {
+        return Answer { rows: all, more: false };
+    }
+    let typed = prefix.to_lower();
+    var first: [Row] = [];
+    var rest: [Row] = [];
+    for r in all {
+        if (r.label.to_lower().starts_with(typed)) {
+            first.push(r);
+        } else {
+            rest.push(r);
+        }
+    }
+    Answer { rows: (first + rest).slice(0, ROWS_MAX), more: true }
+}
+
+// --- the hover card ---
+
+// Markdown code holding a name or a value of the database's, on one line.
+fn code(text: string) -> string {
+    let one = text.replace("\r", " ").replace("\n", " ").replace("`", "'");
+    if (one.len() > 200) { "`${one.substring(0, 200)}…`" } else { "`${one}`" }
+}
+
+fn column_card(t: Table, col: Column) -> string {
+    var facts: [string] = [if (col.not_null) { "not null" } else { "may be null" }];
+    if (col.key) {
+        facts.push("primary key");
+    }
+    match (col.default) {
+        Option.Some(v) => facts.push("default ${code(v)}"),
+        Option.None => { },
+    }
+    "${code("${t.name}.${col.name}")} ${code(col.type_)}\n\n${facts.join(" · ")}"
+}
+
+fn table_card(t: Table) -> string {
+    var lines: [string] = ["${code("${t.schema}.${t.name}")} ${t.kind}", ""];
+    var n = 0;
+    for col in t.columns {
+        if (n == HOVER_COLUMNS) {
+            lines.push("- and ${t.columns.len() - n} more");
+            break;
+        }
+        lines.push("- ${code(col.name)} ${code(col.type_)}${key_mark(col)}");
+        n = n + 1;
+    }
+    lines.join("\n")
+}
+
+fn column_named(t: Table, name: string) -> Option<Column> {
+    for col in t.columns {
+        if (same(col.name, name)) {
+            return Option.Some(col);
+        }
+    }
+    Option.None
+}
+
+// The card for the name under the pointer, "" when it is nothing known.
+pub fn card(n: place.Named, c: Catalog) -> string {
+    let p = n.place;
+    let last = n.parts[n.parts.len() - 1];
+    let before = n.parts.slice(0, n.parts.len() - 1);
+    if (p.kind == "table" && !n.qualifies) {
+        let schema = if (before.len() > 0) { before[before.len() - 1] } else { "" };
+        return match (table_of(c, p, place.Ref { schema: schema, table: last, alias: "" })) {
+            Option.Some(t) => table_card(t),
+            Option.None => "",
+        };
+    }
+    if (before.len() > 0) {
+        match (qualified(c, p, before)) {
+            Option.Some(t) => match (column_named(t, last)) {
+                Option.Some(col) => {
+                    return column_card(t, col);
+                },
+                Option.None => { },
+            },
+            Option.None => { },
+        }
+        return "";
+    }
+    if (!n.qualifies && p.kind == "any") {
+        for r in p.refs {
+            match (table_of(c, p, r)) {
+                Option.Some(t) => match (column_named(t, last)) {
+                    Option.Some(col) => {
+                        return column_card(t, col);
+                    },
+                    Option.None => { },
+                },
+                Option.None => { },
+            }
+        }
+    }
+    match (qualified(c, p, [last])) {
+        Option.Some(t) => table_card(t),
+        Option.None => "",
+    }
+}

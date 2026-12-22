@@ -1,14 +1,17 @@
 {
     "id": "rayala.sql",
     "name": "PostgreSQL & MySQL",
-    "version": "0.1.1",
+    "version": "0.2.0",
     "icon": "icon.png",
     "description": "Browse and query PostgreSQL and MySQL databases: a schema panel, query sheets paged and sorted by the server, read-only by default, and the schema and read-only queries for the agent. Passwords are kept in the system keychain.",
-    "engines": { "ray-sublime": "^0.1.26" },
+    "engines": { "ray-sublime": "^0.1.37" },
     "activation": [
         "onCommand:sql.add_connection",
         "onCommand:sql.remove_connection",
         "onCommand:sql.query",
+        "onCommand:sql.refresh_completions",
+        "onCompletion",
+        "onHover",
         "onTool:sql_schema",
         "onTool:sql_query",
         "onPanel:sql.schema"
@@ -30,13 +33,16 @@
         "sheets": [
             { "id": "sql.query_sheet", "title": "SQL", "kind": "query", "language": "sql" }
         ],
+        "completions": [{ "sheets": ["sql.query_sheet"], "text": true }],
+        "hovers": [{ "sheets": ["sql.query_sheet"], "text": true }],
         "panels": [{ "id": "sql.schema", "title": "Databases", "kind": "tree" }],
         "commands": [
             { "id": "sql.add_connection", "title": "Databases: Add Connection…", "run": "service" },
             { "id": "sql.remove_connection", "title": "Databases: Remove Connection…", "run": "service" },
             { "id": "sql.query", "title": "Databases: New Query…", "run": "service" },
             { "id": "sql.open_table", "title": "Databases: Query Table", "run": "service" },
-            { "id": "sql.column_info", "title": "Databases: Column Info", "run": "service" }
+            { "id": "sql.column_info", "title": "Databases: Column Info", "run": "service" },
+            { "id": "sql.refresh_completions", "title": "Databases: Refresh Completions", "run": "service" }
         ],
         "settings": {
             "sql.read_only": {

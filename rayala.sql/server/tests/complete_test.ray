@@ -1,0 +1,317 @@
+// What rayala.sql offers at a place in a statement, without a server: the
+// caret (or the pointer) is the "|" in each text.
+
+import lib/place;
+import lib/rows;
+
+fn split(text: string) -> (string, int, int) {
+    let cut = text.index_of("|").unwrap_or(0);
+    let before = text.substring(0, cut);
+    let lines = before.split("\n");
+    (before + text.substring(cut + 1, text.len()), lines.len() - 1, lines[lines.len() - 1].len())
+}
+
+fn placed(text: string, engine: string) -> place.Place {
+    let t = split(text);
+    place.at_caret(t.0, t.1, t.2, engine)
+}
+
+// A place in a line: its kind, its qualifier, the tables in scope.
+fn read(text: string) -> string {
+    said(placed(text, "postgres"))
+}
+
+fn said(p: place.Place) -> string {
+    if (p.kind == "none") {
+        return "none";
+    }
+    var refs: [string] = [];
+    for r in p.refs {
+        let schema = if (r.schema == "") { "" } else { "${r.schema}." };
+        let alias = if (r.alias == "") { "" } else { "=${r.alias}" };
+        refs.push("${schema}${r.table}${alias}");
+    }
+    let q = if (p.qualifier.len() == 0) { "" } else { " ${p.qualifier.join(".")}." };
+    "${p.kind}${q} [${refs.join(" ")}]"
+}
+
+fn col(name: string, type_: string, key: bool) -> rows.Column {
+    rows.Column { name: name, type_: type_, not_null: key, default: Option.None, key: key }
+}
+
+fn shop(engine: string) -> rows.Catalog {
+    let main = if (engine == "mysql") { "shop" } else { "public" };
+    rows.Catalog {
+        engine: engine,
+        path: [main],
+        tables: [
+            rows.Table {
+                schema: main,
+                name: "users",
+                kind: "table",
+                columns: [
+                    col("id", "integer", true),
+                    col("email", "text", false),
+                    col("Full Name", "text", false),
+                    col("order", "integer", false)
+                ]
+            },
+            rows.Table {
+                schema: main,
+                name: "orders",
+                kind: "table",
+                columns: [
+                    col("id", "integer", true),
+                    col("user_id", "integer", false),
+                    col("total", "numeric(8,2)", false)
+                ]
+            },
+            rows.Table {
+                schema: "audit",
+                name: "Log",
+                kind: "view",
+                columns: [col("at", "timestamp", false)]
+            }
+        ],
+        partial: false
+    }
+}
+
+fn inserts(text: string, engine: string) -> [string] {
+    let p = placed(text, engine);
+    var out: [string] = [];
+    for r in rows.rows(p, Option.Some(shop(engine)), engine).rows {
+        if (r.kind != "keyword") {
+            out.push(r.insert);
+        }
+    }
+    out
+}
+
+fn hover(text: string) -> string {
+    let t = split(text);
+    match (place.name_at(t.0, t.1, t.2, "postgres")) {
+        Option.Some(n) => rows.card(n, shop("postgres")),
+        Option.None => "",
+    }
+}
+
+@test
+fn a_table_is_expected_where_one_is_named() {
+    assert_eq(read("SELECT * FROM |"), "table []");
+    assert_eq(read("SELECT * FROM us|"), "table []");
+    assert_eq(read("SELECT * FROM users u JOIN |"), "table [users=u]");
+    assert_eq(read("SELECT * FROM users u, |"), "table [users=u]");
+    assert_eq(read("SELECT * FROM audit.|"), "table audit. []");
+    assert_eq(read("SELECT * FROM audit.lo|"), "table audit. []");
+    assert_eq(read("SELECT 1 FROM audit.| WHERE 1 = 1"), "table audit. []");
+    assert_eq(read("INSERT INTO |"), "table []");
+    assert_eq(read("UPDATE |"), "table []");
+    assert_eq(read("UPDATE ONLY |"), "table []");
+    assert_eq(read("DELETE FROM users USING |"), "table [users]");
+    assert_eq(read("SELECT 1 WHERE EXISTS (SELECT 1 FROM |)"), "table []");
+    assert_eq(read("DROP TABLE |"), "table []");
+}
+
+@test
+fn some_words_that_name_a_table_do_not_always() {
+    assert_eq(read("SELECT extract(year FROM |) FROM users"), "any [users]");
+    assert_eq(read("SELECT 1 FROM users WHERE email IS DISTINCT FROM |"), "any [users]");
+    assert_eq(read("SELECT * FROM users FOR UPDATE |"), "any [users]");
+    assert_eq(read("SELECT * FROM users u JOIN orders o USING (|)"), "any [users=u orders=o]");
+    assert_eq(read("SELECT * FROM users ORDER BY id, |"), "any [users]");
+}
+
+@test
+fn a_qualifier_says_whose_columns() {
+    assert_eq(read("SELECT u.| FROM users u"), "column u. [users=u]");
+    assert_eq(read("SELECT u.em|\nFROM users AS u\nWHERE 1 = 1"), "column u. [users=u]");
+    assert_eq(read("SELECT public.users.| FROM users"), "column public.users. [users]");
+    assert_eq(read("SELECT \"My T\".| FROM \"My T\""), "column My T. [My T]");
+    assert_eq(read("SELECT 1.|"), "none");
+}
+
+@test
+fn a_column_or_a_keyword_by_what_is_before() {
+    assert_eq(read("SELECT | FROM users"), "any [users]");
+    assert_eq(read("SELECT id, | FROM users"), "any [users]");
+    assert_eq(read("SELECT count(|) FROM users"), "any [users]");
+    assert_eq(read("SELECT * FROM users WHERE id = |"), "any [users]");
+    assert_eq(read("INSERT INTO users (|"), "any [users]");
+    assert_eq(read("UPDATE users SET |"), "any [users]");
+    assert_eq(read("|"), "keyword []");
+    assert_eq(read("SELECT * |"), "keyword []");
+    assert_eq(read("SELECT id fr| "), "keyword []");
+    assert_eq(read("SELECT * FROM users wh|"), "keyword [users]");
+    assert_eq(read("SELECT * FROM users u ORDER |"), "keyword [users=u]");
+    assert_eq(read("SELECT id AS |"), "none");
+}
+
+@test
+fn nothing_is_offered_in_strings_comments_and_numbers() {
+    assert_eq(read("SELECT 'it''s |' FROM users"), "none");
+    assert_eq(read("SELECT 'open |"), "none");
+    assert_eq(read("SELECT 1 -- a |\nFROM users"), "none");
+    assert_eq(read("SELECT 1 -- a|"), "none");
+    assert_eq(read("SELECT /* a /* b */ | */ 1"), "none");
+    assert_eq(read("SELECT $$ FROM | $$"), "none");
+    assert_eq(read("SELECT $x$ ' $$ $x$, | FROM users"), "any [users]");
+    assert_eq(read("SELECT 12|"), "none");
+    // Each engine reads its own quotes.
+    assert_eq(said(placed("SELECT \"a |\"", "mysql")), "none");
+    assert_eq(said(placed("SELECT 'a\\'b', | FROM users", "mysql")), "any [users]");
+    assert_eq(said(placed("SELECT 1 # x |", "mysql")), "none");
+    assert_eq(said(placed("SELECT `u`.| FROM users `u`", "mysql")), "column u. [users=u]");
+}
+
+@test
+fn only_the_statement_around_the_caret_counts() {
+    assert_eq(read("SELECT * FROM a; SELECT | FROM b; SELECT * FROM c"), "any [b]");
+    assert_eq(read("SELECT ';' , | FROM b"), "any [b]");
+    assert_eq(read("SELECT * FROM a;\n|"), "keyword []");
+}
+
+@test
+fn a_query_sees_its_tables_and_those_around_it() {
+    assert_eq(
+        read("SELECT * FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE |)"),
+        "any [orders=o users=u]"
+    );
+    // A subquery in FROM and the body of a WITH stand alone.
+    assert_eq(read("SELECT * FROM users u JOIN (SELECT | FROM orders) x ON 1 = 1"), "any [orders]");
+    assert_eq(read("WITH x AS (SELECT | FROM orders) SELECT * FROM users"), "any [orders]");
+    assert_eq(read("SELECT | FROM a UNION SELECT * FROM b"), "any [a]");
+    assert_eq(read("SELECT * FROM a UNION ALL SELECT | FROM b"), "any [b]");
+    assert_eq(
+        read("SELECT | FROM (SELECT 1) x, generate_series(1, 2) g, users"),
+        "any [=x =g users]"
+    );
+}
+
+@test
+fn the_rows_come_from_the_catalog() {
+    assert_eq(
+        inserts("SELECT * FROM |", "postgres"),
+        ["users", "orders", "public", "audit", "audit.\"Log\""]
+    );
+    assert_eq(inserts("SELECT * FROM audit.|", "postgres"), ["\"Log\""]);
+    // Quoted where the engine needs it, in its own quotes.
+    assert_eq(
+        inserts("SELECT u.| FROM users u", "postgres"),
+        ["id", "email", "\"Full Name\"", "\"order\""]
+    );
+    assert_eq(
+        inserts("SELECT u.| FROM users u", "mysql"),
+        ["id", "email", "`Full Name`", "`order`"]
+    );
+    // What two tables have is qualified.
+    assert_eq(
+        inserts("SELECT | FROM users u JOIN orders ON true", "postgres"),
+        [
+            "u.id",
+            "email",
+            "\"Full Name\"",
+            "\"order\"",
+            "orders.id",
+            "user_id",
+            "total",
+            "u",
+            "orders"
+        ]
+    );
+    // The names WITH gives are tables, of columns nobody knows here.
+    assert_eq(inserts("WITH users AS (SELECT 1) SELECT * FROM |", "postgres")[0], "users");
+    assert_eq(inserts("WITH users AS (SELECT 1) SELECT users.| FROM users", "postgres").len(), 0);
+    assert_eq(inserts("SELECT x.| FROM (SELECT 1) x", "postgres").len(), 0);
+    // An alias hides the table's name.
+    assert_eq(inserts("SELECT users.| FROM users u", "postgres").len(), 0);
+}
+
+@test
+fn keywords_follow_the_case_typed_and_need_no_catalog() {
+    let none: Option<rows.Catalog> = Option.None;
+    let lower = rows.rows(placed("sel|", "postgres"), none, "postgres");
+    assert_eq(lower.rows[0].label, "select");
+    assert_eq(rows.rows(placed("S|", "postgres"), none, "postgres").rows[0].label, "SELECT");
+    assert_eq(rows.rows(placed("SELECT * FROM |", "postgres"), none, "postgres").rows.len(), 0);
+}
+
+@test
+fn the_list_is_bounded_with_what_is_typed_first() {
+    var tables: [rows.Table] = [];
+    var i = 0;
+    while (i < 500) {
+        tables.push(rows.Table { schema: "public", name: "t${i}", kind: "table", columns: [] });
+        i = i + 1;
+    }
+    tables.push(rows.Table { schema: "public", name: "users", kind: "table", columns: [] });
+    let c = rows.Catalog { engine: "postgres", path: ["public"], tables: tables, partial: false };
+    let got = rows.rows(placed("SELECT * FROM us|", "postgres"), Option.Some(c), "postgres");
+    assert_eq(got.rows.len(), rows.ROWS_MAX);
+    assert(got.more);
+    assert_eq(got.rows[0].label, "users");
+}
+
+@test
+fn the_card_says_what_a_name_is() {
+    assert_eq(hover("SELECT u.i|d FROM users u"), "`users.id` `integer`\n\nnot null · primary key");
+    assert_eq(hover("SELECT to|tal FROM orders"), "`orders.total` `numeric(8,2)`\n\nmay be null");
+    assert(
+        hover("SELECT 1 FROM us|ers").starts_with("`public.users` table\n\n- `id` `integer` · pk")
+    );
+    assert(hover("SELECT u|.id FROM users u").starts_with("`public.users` table"));
+    assert(hover("SELECT 1 FROM users u|").starts_with("`public.users` table"));
+    assert(hover("SELECT 1 FROM audit.\"Lo|g\"").starts_with("`audit.Log` view"));
+    assert_eq(hover("SEL|ECT 1"), "");
+    assert_eq(hover("SELECT 'us|ers' FROM users"), "");
+    assert_eq(hover("SELECT nope| FROM users"), "");
+}
+
+@test
+fn a_column_is_counted_as_the_editor_counts_it() {
+    // An emoji is two UTF-16 units.
+    let p = place.at_caret("SELECT '😀', u. FROM users u", 0, 15, "postgres");
+    assert_eq(said(p), "column u. [users=u]");
+}
+
+@test
+fn the_servers_rows_make_the_tables() {
+    let none: Option<string> = Option.None;
+    let one = fn(t: string, v: string, c: Option<string>, k: string) -> [Option<string>] {
+        [
+            Option.Some("public"),
+            Option.Some(t),
+            Option.Some(v),
+            c,
+            Option.Some("text"),
+            Option.Some(k),
+            none,
+            Option.Some(k)
+        ]
+    };
+    let got = rows.tables_of(
+        [
+            one("a", "0", Option.Some("id"), "1"),
+            one("a", "0", Option.Some("x"), "0"),
+            one("b", "1", none, "0")
+        ]
+    );
+    assert_eq(got.len(), 2);
+    assert_eq(got[0].columns.len(), 2);
+    assert(got[0].columns[0].key && got[0].columns[0].not_null);
+    assert(!got[0].columns[1].key);
+    assert_eq(got[1].kind, "view");
+    assert_eq(got[1].columns.len(), 0);
+}
+
+@test
+fn a_partial_catalog_says_which_columns_it_lacks() {
+    let c = shop("postgres");
+    c.tables[0].columns = [];
+    let p = placed("SELECT | FROM users u JOIN orders o ON true", "postgres");
+    assert_eq(rows.unread(c, p).len(), 0);
+    c.partial = true;
+    let lacks = rows.unread(c, p);
+    assert_eq(lacks.len(), 1);
+    assert_eq(lacks[0].name, "users");
+}

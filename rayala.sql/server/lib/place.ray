@@ -1,0 +1,840 @@
+// What a place in a SQL text expects: a table, a column of one table, any
+// column, a keyword, or nothing — and which tables the statement around it
+// names there, with their aliases.
+//
+// It reads tokens and does not parse: a statement being written is nearly
+// always incomplete. Nothing here talks to a server, or to the editor.
+
+// "word" (a name or a keyword), "quoted" (a quoted name), "string", "number",
+// "comment" or "punct". `text` is the name without its quotes.
+pub struct Tok {
+    kind: string,
+    text: string,
+    from: int,
+    to: int,
+    // Still open where the text ends.
+    open: bool,
+}
+
+// A table the statement names: `alias` is "" when it has none, and `table` is
+// "" for a subquery, whose columns are not worked out.
+pub struct Ref {
+    schema: string,
+    table: string,
+    alias: string,
+}
+
+pub struct Place {
+    // "table", "column" (of `qualifier`), "any" (a column of the tables in
+    // scope), "keyword" or "none".
+    kind: string,
+    // What is written before the dot: ["u"], ["public", "users"].
+    qualifier: [string],
+    // The word up to the caret.
+    prefix: string,
+    // The tables in scope, the innermost query's first.
+    refs: [Ref],
+    // The names WITH gives, which are not tables of the server.
+    ctes: [string],
+}
+
+// A name under the pointer: the names it is written with, and its place.
+pub struct Named {
+    parts: [string],
+    // Whether a dot follows: it qualifies something.
+    qualifies: bool,
+    place: Place,
+}
+
+// Words that are not a table's or a column's name when they stand bare. A
+// name that is one of these is quoted when it is inserted.
+pub const RESERVED: [string] = [
+    "all",
+    "alter",
+    "analyze",
+    "and",
+    "any",
+    "as",
+    "asc",
+    "between",
+    "by",
+    "case",
+    "cast",
+    "check",
+    "collate",
+    "column",
+    "constraint",
+    "create",
+    "cross",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "default",
+    "delete",
+    "desc",
+    "distinct",
+    "do",
+    "drop",
+    "else",
+    "end",
+    "except",
+    "exists",
+    "false",
+    "fetch",
+    "for",
+    "foreign",
+    "from",
+    "full",
+    "grant",
+    "group",
+    "having",
+    "in",
+    "index",
+    "inner",
+    "insert",
+    "intersect",
+    "into",
+    "is",
+    "join",
+    "key",
+    "lateral",
+    "left",
+    "like",
+    "limit",
+    "natural",
+    "not",
+    "null",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "outer",
+    "primary",
+    "references",
+    "returning",
+    "right",
+    "select",
+    "set",
+    "table",
+    "then",
+    "to",
+    "true",
+    "union",
+    "unique",
+    "update",
+    "user",
+    "using",
+    "values",
+    "when",
+    "where",
+    "window",
+    "with"
+];
+
+// Words after which an operand has ended.
+const OPERANDS: [string] = [
+    "null",
+    "true",
+    "false",
+    "end",
+    "current_date",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "default",
+    "asc",
+    "desc"
+];
+
+// Words another keyword, and not a name, follows.
+const LEADS: [string] = [
+    "group",
+    "order",
+    "left",
+    "right",
+    "inner",
+    "full",
+    "cross",
+    "natural",
+    "outer",
+    "insert",
+    "delete",
+    "create",
+    "drop",
+    "alter",
+    "is",
+    "limit",
+    "offset",
+    "fetch",
+    "for",
+    "with",
+    "union",
+    "intersect",
+    "except"
+];
+
+const CLAUSES: [string] = [
+    "select",
+    "from",
+    "join",
+    "on",
+    "where",
+    "group",
+    "order",
+    "having",
+    "set",
+    "values",
+    "limit",
+    "returning",
+    "into",
+    "update",
+    "window",
+    "using",
+    "offset"
+];
+
+const COMBINES: [string] = ["union", "intersect", "except"];
+
+fn letter(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c > '\u{7f}'
+}
+
+fn digit(c: char) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn slice(cs: [char], from: int, to: int) -> string {
+    var out: [string] = [];
+    var i = from;
+    while (i < to && i < cs.len()) {
+        out.push(to_string(cs[i]));
+        i = i + 1;
+    }
+    out.join("")
+}
+
+fn at_is(cs: [char], i: int, c: char) -> bool {
+    i >= 0 && i < cs.len() && cs[i] == c
+}
+
+// Where a quoted run that starts at `i` ends (past its closing quote), and
+// whether it was closed. The quote doubled is one of its characters.
+fn quoted_end(cs: [char], i: int, escapes: bool) -> (int, bool) {
+    let q = cs[i];
+    var j = i + 1;
+    while (j < cs.len()) {
+        if (escapes && cs[j] == '\\') {
+            j = j + 2;
+        } else if (cs[j] == q) {
+            if (at_is(cs, j + 1, q)) {
+                j = j + 2;
+            } else {
+                return (j + 1, true);
+            }
+        } else {
+            j = j + 1;
+        }
+    }
+    (cs.len(), false)
+}
+
+// PostgreSQL's $tag$ … $tag$ at `i`: the length of the opening tag, 0 when
+// there is none ($1 is a parameter).
+fn dollar_tag(cs: [char], i: int) -> int {
+    var j = i + 1;
+    if (j < cs.len() && digit(cs[j])) {
+        return 0;
+    }
+    while (j < cs.len() && (letter(cs[j]) || digit(cs[j]))) {
+        j = j + 1;
+    }
+    if (at_is(cs, j, '$')) { j + 1 - i } else { 0 }
+}
+
+fn same_run(cs: [char], a: int, b: int, n: int) -> bool {
+    if (b + n > cs.len()) {
+        return false;
+    }
+    var k = 0;
+    while (k < n) {
+        if (cs[a + k] != cs[b + k]) {
+            return false;
+        }
+        k = k + 1;
+    }
+    true
+}
+
+pub fn tokens(cs: [char], engine: string) -> [Tok] {
+    let mysql = engine == "mysql";
+    var out: [Tok] = [];
+    var i = 0;
+    while (i < cs.len()) {
+        let c = cs[i];
+        if (c == ' ' || c == '\n' || c == '\t' || c == '\r') {
+            i = i + 1;
+        } else if ((c == '-' && at_is(cs, i + 1, '-')) || (mysql && c == '#')) {
+            var j = i;
+            while (j < cs.len() && cs[j] != '\n') {
+                j = j + 1;
+            }
+            // Open to the end of its line: a caret there is still in it.
+            out.push(Tok { kind: "comment", text: "", from: i, to: j, open: true });
+            i = j;
+        } else if (c == '/' && at_is(cs, i + 1, '*')) {
+            // PostgreSQL's nest.
+            var depth = 1;
+            var j = i + 2;
+            while (j < cs.len() && depth > 0) {
+                if (cs[j] == '*' && at_is(cs, j + 1, '/')) {
+                    depth = depth - 1;
+                    j = j + 2;
+                } else if (!mysql && cs[j] == '/' && at_is(cs, j + 1, '*')) {
+                    depth = depth + 1;
+                    j = j + 2;
+                } else {
+                    j = j + 1;
+                }
+            }
+            out.push(Tok { kind: "comment", text: "", from: i, to: j, open: depth > 0 });
+            i = j;
+        } else if (c == '\'' || (mysql && c == '"')) {
+            // E'…' is the one PostgreSQL reads backslashes in.
+            let before = if (out.len() > 0) { out[out.len() - 1] } else { nothing() };
+            let e = before.kind == "word" && before.to == i && before.text.to_lower() == "e";
+            let end = quoted_end(cs, i, mysql || e);
+            out.push(Tok { kind: "string", text: "", from: i, to: end.0, open: !end.1 });
+            i = end.0;
+        } else if (c == '`' || c == '"') {
+            let end = quoted_end(cs, i, false);
+            let q = to_string(c);
+            let name = slice(cs, i + 1, if (end.1) { end.0 - 1 } else { end.0 });
+            out.push(
+                Tok {
+                    kind: "quoted",
+                    text: name.replace(q + q, q),
+                    from: i,
+                    to: end.0,
+                    open: !end.1
+                }
+            );
+            i = end.0;
+        } else if (!mysql && c == '$' && dollar_tag(cs, i) > 0) {
+            let n = dollar_tag(cs, i);
+            var j = i + n;
+            while (j < cs.len() && !same_run(cs, i, j, n)) {
+                j = j + 1;
+            }
+            let closed = j < cs.len();
+            let to = if (closed) { j + n } else { cs.len() };
+            out.push(Tok { kind: "string", text: "", from: i, to: to, open: !closed });
+            i = to;
+        } else if (letter(c)) {
+            var j = i;
+            while (j < cs.len() && (letter(cs[j]) || digit(cs[j]) || cs[j] == '$')) {
+                j = j + 1;
+            }
+            out.push(Tok { kind: "word", text: slice(cs, i, j), from: i, to: j, open: false });
+            i = j;
+        } else if (digit(c)) {
+            var j = i;
+            while (j < cs.len() && (letter(cs[j]) || digit(cs[j]) || cs[j] == '.')) {
+                j = j + 1;
+            }
+            out.push(Tok { kind: "number", text: "", from: i, to: j, open: false });
+            i = j;
+        } else {
+            out.push(Tok { kind: "punct", text: to_string(c), from: i, to: i + 1, open: false });
+            i = i + 1;
+        }
+    }
+    out
+}
+
+fn nothing() -> Tok {
+    Tok { kind: "", text: "", from: -1, to: -1, open: false }
+}
+
+// The character a line and a column in UTF-16 units (LSP's) stand for.
+pub fn offset_of(cs: [char], line: int, character: int) -> int {
+    var i = 0;
+    var row = 0;
+    while (i < cs.len() && row < line) {
+        if (cs[i] == '\n') {
+            row = row + 1;
+        }
+        i = i + 1;
+    }
+    var units = 0;
+    while (i < cs.len() && units < character && cs[i] != '\n') {
+        units = units + if (cs[i] > '\u{ffff}') { 2 } else { 1 };
+        i = i + 1;
+    }
+    i
+}
+
+// --- reading a statement's tokens ---
+
+fn at(ts: [Tok], i: int) -> Tok {
+    if (i >= 0 && i < ts.len()) { ts[i] } else { nothing() }
+}
+
+// The keyword a token is, lower case; "" for anything else.
+fn key(t: Tok) -> string {
+    if (t.kind == "word") { t.text.to_lower() } else { "" }
+}
+
+fn is_punct(t: Tok, text: string) -> bool {
+    t.kind == "punct" && t.text == text
+}
+
+fn is_name(t: Tok) -> bool {
+    t.kind == "quoted" || (t.kind == "word" && !RESERVED.contains(t.text.to_lower()))
+}
+
+// The tokens of the statement around `caret`, comments left out.
+fn statement(all: [Tok], caret: int) -> [Tok] {
+    var out: [Tok] = [];
+    for t in all {
+        if (t.kind == "comment") {
+            continue;
+        }
+        if (is_punct(t, ";")) {
+            if (t.to <= caret) {
+                out = [];
+                continue;
+            }
+            return out;
+        }
+        out.push(t);
+    }
+    out
+}
+
+// The parentheses of a statement: for each token the pair it is in (0, the
+// statement itself), and for each pair where it opens and the one around it.
+struct Pairs {
+    of: [int],
+    opens: [int],
+    around: [int],
+}
+
+fn pairs_of(ts: [Tok]) -> Pairs {
+    var of: [int] = [];
+    var opens: [int] = [-1];
+    var around: [int] = [-1];
+    var here = 0;
+    var i = 0;
+    while (i < ts.len()) {
+        if (is_punct(ts[i], ")") && here != 0) {
+            here = around[here];
+        }
+        of.push(here);
+        if (is_punct(ts[i], "(")) {
+            opens.push(i);
+            around.push(here);
+            here = opens.len() - 1;
+        }
+        i = i + 1;
+    }
+    Pairs { of: of, opens: opens, around: around }
+}
+
+// The pair a place just before token `i` is in.
+fn pair_before(ts: [Tok], p: Pairs, i: int) -> int {
+    if (i <= 0) {
+        return 0;
+    }
+    let last = i - 1;
+    if (!is_punct(ts[last], "(")) {
+        return p.of[last];
+    }
+    var k = 0;
+    while (k < p.opens.len()) {
+        if (p.opens[k] == last) {
+            return k;
+        }
+        k = k + 1;
+    }
+    0
+}
+
+// The tokens of a pair (its own, not those of the pairs in it) that belong to
+// the same query as token `i`: what UNION joins are queries apart.
+fn query_around(ts: [Tok], p: Pairs, pair: int, i: int) -> [int] {
+    var out: [int] = [];
+    var k = 0;
+    while (k < ts.len()) {
+        if (p.of[k] == pair) {
+            if (COMBINES.contains(key(ts[k]))) {
+                if (k >= i) {
+                    return out;
+                }
+                out = [];
+            } else {
+                out.push(k);
+            }
+        }
+        k = k + 1;
+    }
+    out
+}
+
+// Whether a table's name comes after the word at own[n]: FROM, JOIN, INTO,
+// UPDATE… — but not the FROM of EXTRACT(year FROM d), of IS DISTINCT FROM, or
+// the UPDATE of FOR UPDATE and ON DUPLICATE KEY UPDATE.
+fn opens_table(ts: [Tok], own: [int], n: int, root: bool) -> bool {
+    let word = key(ts[own[n]]);
+    let before = if (n > 0) { key(ts[own[n - 1]]) } else { "" };
+    if (word == "from") {
+        if (before == "distinct" && n > 1 && ["is", "not"].contains(key(ts[own[n - 2]]))) {
+            return false;
+        }
+        if (root) {
+            return true;
+        }
+        var k = 0;
+        while (k < n) {
+            if (["select", "delete"].contains(key(ts[own[k]]))) {
+                return true;
+            }
+            k = k + 1;
+        }
+        return false;
+    }
+    if (word == "update") {
+        return !["for", "do", "on", "key", "no"].contains(before);
+    }
+    if (word == "using") {
+        // DELETE FROM a USING b; a JOIN's USING has a list.
+        return n + 1 >= own.len() || !is_punct(ts[own[n + 1]], "(");
+    }
+    word == "join"
+        || word == "into"
+        || word == "table"
+        || word == "truncate"
+        || ((word == "describe" || word == "desc") && n == 0)
+}
+
+// Skips what may stand between FROM and the name.
+fn past_only(ts: [Tok], own: [int], n: int) -> int {
+    var k = n;
+    while (k < own.len() && ["only", "lateral", "table"].contains(key(ts[own[k]]))) {
+        k = k + 1;
+    }
+    k
+}
+
+// The tables named by a query's own tokens. The word being typed (`skip`) is
+// not one yet.
+fn refs_in(ts: [Tok], own: [int], root: bool, skip: int) -> [Ref] {
+    var out: [Ref] = [];
+    var n = 0;
+    while (n < own.len()) {
+        if (!opens_table(ts, own, n, root)) {
+            n = n + 1;
+            continue;
+        }
+        let lists = ["from", "update", "using"].contains(key(ts[own[n]]));
+        n = n + 1;
+        var more = true;
+        while (more) {
+            more = false;
+            n = past_only(ts, own, n);
+            if (n >= own.len()) {
+                break;
+            }
+            var parts: [string] = [];
+            var known = true;
+            if (is_punct(ts[own[n]], "(")) {
+                // A subquery: "(" and ")" are this query's, what is inside not.
+                n = n + 1;
+                if (n < own.len() && is_punct(ts[own[n]], ")")) {
+                    n = n + 1;
+                }
+                known = false;
+            } else if (is_name(ts[own[n]]) && own[n] != skip) {
+                parts.push(ts[own[n]].text);
+                n = n + 1;
+                while (n < own.len() && is_punct(ts[own[n]], ".")) {
+                    // "audit." still waits for its table; what comes after
+                    // a space is the rest of the statement.
+                    let next = at(ts, own[n] + 1);
+                    let named = ["word", "quoted"].contains(next.kind)
+                        && next.from == ts[own[n]].to;
+                    if (!named || own[n] + 1 == skip) {
+                        known = false;
+                        n = n + if (named) { 2 } else { 1 };
+                        break;
+                    }
+                    parts.push(next.text);
+                    n = n + 2;
+                }
+                if (lists && n < own.len() && is_punct(ts[own[n]], "(")) {
+                    // generate_series(…): rows of a function.
+                    n = n + 1;
+                    if (n < own.len() && is_punct(ts[own[n]], ")")) {
+                        n = n + 1;
+                    }
+                    known = false;
+                }
+            } else {
+                break;
+            }
+            var alias = "";
+            if (n < own.len() && key(ts[own[n]]) == "as") {
+                n = n + 1;
+            }
+            if (n < own.len() && is_name(ts[own[n]]) && own[n] != skip) {
+                alias = ts[own[n]].text;
+                n = n + 1;
+            }
+            if (known) {
+                out.push(
+                    Ref {
+                        schema: if (parts.len() > 1) { parts[parts.len() - 2] } else { "" },
+                        table: parts[parts.len() - 1],
+                        alias: alias
+                    }
+                );
+            } else if (alias != "") {
+                out.push(Ref { schema: "", table: "", alias: alias });
+            }
+            if (lists && n < own.len() && is_punct(ts[own[n]], ",")) {
+                n = n + 1;
+                more = true;
+            }
+        }
+    }
+    out
+}
+
+// The names of WITH a AS (…), b (x, y) AS MATERIALIZED (…).
+fn ctes_of(ts: [Tok], p: Pairs) -> [string] {
+    var out: [string] = [];
+    var i = 0;
+    while (i < ts.len()) {
+        if (key(ts[i]) == "with") {
+            var k = i + 1;
+            if (key(at(ts, k)) == "recursive") {
+                k = k + 1;
+            }
+            var more = true;
+            while (more) {
+                more = false;
+                if (!is_name(at(ts, k))) {
+                    break;
+                }
+                let name = ts[k].text;
+                let pair = p.of[k];
+                k = past_list(ts, p, k + 1, pair);
+                if (key(at(ts, k)) != "as") {
+                    break;
+                }
+                out.push(name);
+                k = k + 1;
+                while (["not", "materialized"].contains(key(at(ts, k)))) {
+                    k = k + 1;
+                }
+                k = past_list(ts, p, k, pair);
+                if (is_punct(at(ts, k), ",")) {
+                    k = k + 1;
+                    more = true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+// Past the "( … )" at `k`, if there is one there.
+fn past_list(ts: [Tok], p: Pairs, k: int, pair: int) -> int {
+    if (!is_punct(at(ts, k), "(")) {
+        return k;
+    }
+    var j = k + 1;
+    while (j < ts.len() && p.of[j] != pair) {
+        j = j + 1;
+    }
+    j + 1
+}
+
+// The tables a place before token `i` sees: its own query's, then those of
+// the ones around it. The body of a WITH and a subquery in FROM stand alone.
+fn scope_of(ts: [Tok], p: Pairs, i: int, skip: int) -> [Ref] {
+    var out: [Ref] = [];
+    var pair = pair_before(ts, p, i);
+    var from = i;
+    var more = true;
+    while (more) {
+        let own = query_around(ts, p, pair, from);
+        out = out + refs_in(ts, own, pair == 0, skip);
+        if (pair == 0) {
+            break;
+        }
+        let open = p.opens[pair];
+        let before = key(at(ts, open - 1));
+        let starts = key(at(ts, open + 1));
+        let query = starts == "select" || starts == "with" || starts == "";
+        if (query && ["as", "materialized", "from", "join"].contains(before)) {
+            more = false;
+        }
+        from = open;
+        pair = p.around[pair];
+    }
+    out
+}
+
+// The last clause word of a place's own query before it.
+fn clause_before(ts: [Tok], own: [int], i: int, root: bool) -> string {
+    var found = "";
+    var n = 0;
+    while (n < own.len() && own[n] < i) {
+        let word = key(ts[own[n]]);
+        if (CLAUSES.contains(word)) {
+            // EXTRACT's FROM starts no clause.
+            if (word != "from" || opens_table(ts, own, n, root)) {
+                found = word;
+            }
+        }
+        n = n + 1;
+    }
+    found
+}
+
+// Whether what is before token `i` puts a table's name there.
+fn wants_table(ts: [Tok], p: Pairs, i: int) -> bool {
+    let pair = pair_before(ts, p, i);
+    let own = query_around(ts, p, pair, i);
+    var n = 0;
+    while (n < own.len() && own[n] < i) {
+        n = n + 1;
+    }
+    // own[n - 1] is the token before the place, if it is this query's.
+    if (n == 0) {
+        return false;
+    }
+    n = n - 1;
+    if (is_punct(ts[own[n]], ",")) {
+        return ["from", "using"].contains(clause_before(ts, own, i, pair == 0));
+    }
+    while (n > 0 && ["only", "lateral"].contains(key(ts[own[n]]))) {
+        n = n - 1;
+    }
+    own[n] < i && opens_table(ts, own.slice(0, n + 1), n, pair == 0)
+}
+
+// Whether an operand ends at token `i`, so that what follows is a keyword.
+fn ends_operand(ts: [Tok], i: int) -> bool {
+    let t = at(ts, i);
+    if (["quoted", "string", "number"].contains(t.kind) || is_punct(t, ")") || is_punct(t, "]")) {
+        return true;
+    }
+    if (is_punct(t, "*")) {
+        let b = at(ts, i - 1);
+        return ["select", "distinct"].contains(key(b))
+            || is_punct(b, ".")
+            || is_punct(b, ",")
+            || is_punct(b, "(");
+    }
+    is_name(t) || OPERANDS.contains(key(t))
+}
+
+// What is expected in place of token `i` (or before it, when nothing is typed
+// yet), whose names before a dot are `qualifier`, starting at `first`.
+fn place_at(ts: [Tok], p: Pairs, first: int, qualifier: [string], skip: int) -> Place {
+    let refs = scope_of(ts, p, first, skip);
+    let ctes = ctes_of(ts, p);
+    let kind = if (wants_table(ts, p, first)) {
+        "table"
+    } else if (qualifier.len() > 0) {
+        "column"
+    } else {
+        let before = at(ts, first - 1);
+        let word = key(before);
+        if (word == "as") {
+            // A name of the reader's own.
+            "none"
+        } else if (first == 0 || ends_operand(ts, first - 1) || LEADS.contains(word)) {
+            "keyword"
+        } else {
+            "any"
+        }
+    };
+    Place { kind: kind, qualifier: qualifier, prefix: "", refs: refs, ctes: ctes }
+}
+
+// The names before a dot at token `i`, and where they start.
+fn chain_before(ts: [Tok], i: int) -> ([string], int) {
+    var parts: [string] = [];
+    var first = i;
+    while (is_punct(at(ts, first - 1), ".")
+        && ["word", "quoted"].contains(at(ts, first - 2).kind)) {
+        parts = [ts[first - 2].text] + parts;
+        first = first - 2;
+    }
+    (parts, first)
+}
+
+fn no_place() -> Place {
+    Place { kind: "none", qualifier: [], prefix: "", refs: [], ctes: [] }
+}
+
+// What is expected at the caret.
+pub fn at_caret(text: string, line: int, character: int, engine: string) -> Place {
+    let cs = text.chars();
+    let caret = offset_of(cs, line, character);
+    let all = tokens(cs, engine);
+    for t in all {
+        let inside = t.from < caret && (caret < t.to || (t.open && caret == t.to));
+        if (inside && ["comment", "string", "quoted"].contains(t.kind)) {
+            return no_place();
+        }
+        if (t.kind == "number" && t.from < caret && caret <= t.to) {
+            return no_place();
+        }
+    }
+    let ts = statement(all, caret);
+    // The token being typed, or the first one after the caret.
+    var i = 0;
+    while (i < ts.len() && (ts[i].to < caret || (ts[i].to == caret && ts[i].kind != "word"))) {
+        i = i + 1;
+    }
+    let typing = i < ts.len() && ts[i].kind == "word" && ts[i].from < caret;
+    let chain = chain_before(ts, i);
+    if (is_punct(at(ts, i - 1), ".") && chain.0.len() == 0) {
+        return no_place();
+    }
+    let place = place_at(ts, pairs_of(ts), chain.1, chain.0, if (typing) { i } else { -1 });
+    place.prefix = if (typing) { slice(cs, ts[i].from, caret) } else { "" };
+    place
+}
+
+// The name under the pointer, if there is one.
+pub fn name_at(text: string, line: int, character: int, engine: string) -> Option<Named> {
+    let cs = text.chars();
+    let at_ = offset_of(cs, line, character);
+    let ts = statement(tokens(cs, engine), at_);
+    var i = 0;
+    while (i < ts.len()) {
+        let t = ts[i];
+        if (t.from <= at_ && at_ <= t.to && ["word", "quoted"].contains(t.kind) && !t.open) {
+            let chain = chain_before(ts, i);
+            if (chain.0.len() == 0 && !is_name(t)) {
+                return Option.None;
+            }
+            return Option.Some(
+                Named {
+                    parts: chain.0 + [t.text],
+                    qualifies: is_punct(at(ts, i + 1), "."),
+                    place: place_at(ts, pairs_of(ts), chain.1, chain.0, -1)
+                }
+            );
+        }
+        i = i + 1;
+    }
+    Option.None
+}

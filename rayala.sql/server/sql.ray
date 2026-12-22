@@ -13,6 +13,10 @@
 //                              tables and views, columns (ray/treeChildren)
 //   the query sheet            a statement the reader writes on a connection,
 //   sql.query_sheet            its rows paged and sorted by the server
+//   completion and hover       in the query sheet, from the connection's
+//                              catalog (lib/place, lib/rows), kept in memory
+//                              and read in the background: what is being
+//                              typed is never sent to the server
 //   the tools sql_schema       the schema, and the rows of a read-only
 //   and sql_query              statement, for the agent
 //
@@ -26,8 +30,7 @@
 // server page and sort; elsewhere the names come with the rows (query_rows,
 // db 0.12), without types.
 //
-// Every request opens its connection and closes it: nothing is kept between
-// them, so a server that restarted, or a password that changed, is simply
+// Every request opens its connection and closes it: no connection is kept, so a server that restarted, or a password that changed, is simply
 // met the next time. A statement that takes long runs in a fiber of its own,
 // says how it goes (ray/progress) and can be cancelled (given up on: the
 // server finishes it unheard).
@@ -38,6 +41,8 @@ import std/random;
 import std/time;
 import db/postgres;
 import db/mysql;
+import lib/place;
+import lib/rows as offers;
 
 struct State {
     folder: string,
@@ -55,15 +60,49 @@ struct State {
     loaded: bool,
     loading: int,
     parked: [Parked],
+    // What is known of each connection's schema, by its key.
+    known: Map<string, Known>,
+    readings: int,
+}
+
+// A connection's catalog, and how its reading goes.
+struct Known {
+    catalog: Option<offers.Catalog>,
+    // The last reading begun: the answer of an earlier one is dropped.
+    reading: int,
+    under_way: bool,
+    started: int,
+    read_at: int,
+    // 0 when the last reading did not fail.
+    failed_at: int,
+    said_failed: bool,
+    // Something was written since the reading under way began.
+    stale: bool,
+    // The reader asked for it, and is told when it is in.
+    telling: bool,
+    // The tables of a partial catalog whose columns were asked for.
+    asked: [string],
+}
+
+// What a fiber read: a catalog or, of a partial one, a table's columns.
+struct Reading {
+    key: string,
+    name: string,
+    reading: int,
+    table: bool,
+    got: Result<offers.Catalog, string>,
 }
 
 // What the loop waits on, from any fiber: bytes from the editor (none: stdin
-// closed), a job's answer, or a message a fiber has for the editor. Only the
+// closed), a job's answer, a message a fiber has for the editor, a catalog
+// read, or the key of a connection a statement wrote on. Only the
 // loop writes to stdout, so two fibers' messages never mix.
 struct Event {
     input: Option<bytes>,
     answer: Option<(int, string, bool)>,
     out: Option<string>,
+    read: Option<Reading>,
+    wrote: Option<string>,
 }
 
 struct Job {
@@ -131,6 +170,18 @@ const CONNECT_WAIT_MS: int = 10000;
 
 const CELL_IN_TEXT: int = 200;
 
+// How long a catalog is taken as current, how long a server that failed is
+// left alone, and how long a reading may take before another is begun.
+const FRESH_MS: int = 300000;
+
+const RETRY_MS: int = 60000;
+
+const READING_MS: int = 60000;
+
+// The columns a catalog holds at most: past them it has the tables alone, and
+// a table's columns are read when a statement names it.
+const COLUMNS_MAX: int = 50000;
+
 const VIEW: string = "ray_sublime_statement";
 
 // The words a statement that only reads starts with.
@@ -164,7 +215,9 @@ fn main() -> int {
         passwords: Map.new(),
         loaded: false,
         loading: 0,
-        parked: []
+        parked: [],
+        known: Map.new(),
+        readings: 0
     };
     let events = st.events;
     let _reader = spawn(fn() -> unit {
@@ -172,7 +225,16 @@ fn main() -> int {
         while (reading) {
             let chunk = io.read(65536);
             reading = chunk.is_some();
-            send(events, Event { input: chunk, answer: Option.None, out: Option.None });
+            send(
+                events,
+                Event {
+                    input: chunk,
+                    answer: Option.None,
+                    out: Option.None,
+                    read: Option.None,
+                    wrote: Option.None
+                }
+            );
         }
     });
     var running = true;
@@ -188,7 +250,9 @@ fn main() -> int {
                     }
                     match (ev.answer) {
                         Option.Some(done) => answered_job(st, done),
-                        Option.None => if (ev.out.is_some()) { } else {
+                        Option.None => if (ev.out.is_some()) { } else if (ev.read.is_some() || ev.wrote.is_some()) {
+                            learned(st, ev);
+                        } else {
                             match (ev.input) {
                                 Option.Some(chunk) => {
                                     buf = buf + chunk;
@@ -327,6 +391,8 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
             }
         } else if (command == "sql.column_info") {
             column_info(st, node);
+        } else if (command == "sql.refresh_completions") {
+            refresh_completions(st);
         }
     } else if (method == "ray/treeChildren") {
         let node = json.get_string(params, "node").unwrap_or("");
@@ -357,15 +423,24 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
                 let password = password_of(st, c);
                 let schema = if (parts.len() > 1) { parts[1] } else { "" };
                 let read_only = st.read_only;
+                let events = st.events;
                 start_job(st, id, "Querying ${c.name}", fn() -> (string, bool) {
                     match (sheet_rows(c, password, schema, query, params, read_only)) {
-                        Result.Ok(rows) => (rows, true),
+                        Result.Ok(rows) => {
+                            if (!reads(query)) {
+                                // It may have changed the schema.
+                                send(events, wrote_event(c.key));
+                            }
+                            (rows, true)
+                        },
                         Result.Err(e) => (e, false),
                     }
                 });
             },
             Option.None => fail(id, "this sheet's connection (${parts[0]}) is gone: open a new query on another"),
         }
+    } else if (method == "ray/completion" || method == "ray/hover") {
+        reply(id, provided(st, method, params));
     } else if (method == "ray/callTool") {
         let arguments = json.member(params, "arguments").unwrap_or(json.Json.JNull);
         let tool = json.get_string(params, "tool").unwrap_or("");
@@ -665,6 +740,8 @@ fn open_query(st: State, name: string, schema: string, text: string) -> unit {
     } else {
         "SHOW TABLES;\n"
     };
+    // So that its completions are in by the first word.
+    warm(st, c);
     let where_ = if (schema == "") { c.name } else { "${c.name} · ${schema}" };
     ask(
         st,
@@ -788,6 +865,7 @@ fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
                 }
                 st.conns = kept;
                 st.passwords.remove(c.key);
+                st.known.remove(c.key);
                 save_list(st);
                 ask(
                     st,
@@ -844,10 +922,7 @@ fn add_connection(st: State, c: Cfg, password: string) -> unit {
             },
             Result.Err(e) => "Databases: ${c.name} added, but it does not connect now: ${e}",
         };
-        send(
-            events,
-            Event { input: Option.None, answer: Option.None, out: Option.Some(note_text(said)) }
-        );
+        send(events, out_event(note_text(said)));
         let _n = n;
     });
 }
@@ -1523,6 +1598,403 @@ fn column_info(st: State, node: string) -> unit {
     });
 }
 
+// --- completion and hover ---
+
+// The rows for the caret, or the card for the pointer, from what is known of
+// the sheet's connection: the server is never waited for.
+fn provided(st: State, method: string, params: json.Json) -> string {
+    let completing = method == "ray/completion";
+    let parts = json.get_string(params, "context").unwrap_or("").split(SEP);
+    let c = match (cfg_named(st, parts[0])) {
+        Option.Some(v) => v,
+        Option.None => {
+            return "null";
+        },
+    };
+    warm(st, c);
+    let catalog = catalog_for(st, c, if (parts.len() > 1) { parts[1] } else { "" });
+    // The whole text or, when it was too long to come, the line.
+    let whole = json.get_string(params, "text");
+    let text = match (whole) {
+        Option.Some(v) => v,
+        Option.None => json.get_string(params, "line_text").unwrap_or(""),
+    };
+    let line = if (whole.is_some()) { json.get_int(params, "line").unwrap_or(0) } else { 0 };
+    let character = json.get_int(params, "character").unwrap_or(0);
+    if (completing) {
+        let p = place.at_caret(text, line, character, c.engine);
+        if (p.kind == "none") {
+            return "null";
+        }
+        let lacking = read_columns(st, c, catalog, p);
+        let answer = offers.rows(p, catalog, c.engine);
+        var items = json.arr();
+        for r in answer.rows {
+            items = items.item(json.obj()
+                .field("label", r.label)
+                .field("detail", r.detail)
+                .field("kind", r.kind)
+                .field("insert", r.insert));
+        }
+        return json.obj()
+            .field("items", items)
+            .field("incomplete", answer.more || lacking || catalog.is_none())
+            .render();
+    }
+    match (catalog) {
+        Option.Some(known) => match (place.name_at(text, line, character, c.engine)) {
+            Option.Some(n) => {
+                let _lacking = read_columns(st, c, catalog, n.place);
+                let card = offers.card(n, known);
+                if (card != "") {
+                    return json.obj().field("contents", card).render();
+                }
+            },
+            Option.None => { },
+        },
+        Option.None => { },
+    }
+    "null"
+}
+
+// A connection's catalog, its unqualified names looked for where the sheet's
+// statements run.
+fn catalog_for(st: State, c: Cfg, schema: string) -> Option<offers.Catalog> {
+    match (st.known.get(c.key)) {
+        Option.Some(k) => match (k.catalog) {
+            Option.Some(got) => Option.Some(
+                offers.Catalog {
+                    engine: got.engine,
+                    path: if (schema == "") { got.path } else { [schema] },
+                    tables: got.tables,
+                    partial: got.partial
+                }
+            ),
+            Option.None => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+// Begins to read a connection's catalog unless it is known and recent, being
+// read, or its server has just failed.
+fn warm(st: State, c: Cfg) -> unit {
+    let now = time.now();
+    match (st.known.get(c.key)) {
+        Option.Some(k) => {
+            let busy = k.under_way && now - k.started < READING_MS;
+            let resting = k.failed_at > 0 && now - k.failed_at < RETRY_MS;
+            let fresh = k.catalog.is_some() && now - k.read_at < FRESH_MS;
+            if (!busy && !resting && !fresh) {
+                read_again(st, c, k);
+            }
+        },
+        Option.None => {
+            let k = Known {
+                catalog: Option.None,
+                reading: 0,
+                under_way: false,
+                started: 0,
+                read_at: 0,
+                failed_at: 0,
+                said_failed: false,
+                stale: false,
+                telling: false,
+                asked: []
+            };
+            st.known.insert(c.key, k);
+            read_again(st, c, k);
+        },
+    }
+}
+
+fn read_again(st: State, c: Cfg, k: Known) -> unit {
+    st.readings = st.readings + 1;
+    k.reading = st.readings;
+    k.under_way = true;
+    k.started = time.now();
+    k.stale = false;
+    let password = password_of(st, c);
+    let events = st.events;
+    let reading = k.reading;
+    let _f = spawn(fn() -> unit {
+        let got = read_catalog(c, password, COLUMNS_MAX);
+        send(
+            events,
+            read_event(
+                Reading { key: c.key, name: c.name, reading: reading, table: false, got: got }
+            )
+        );
+    });
+}
+
+// Of a partial catalog: asks for the columns of the tables a place speaks of,
+// each once. Whether there are some to wait for.
+fn read_columns(st: State, c: Cfg, catalog: Option<offers.Catalog>, p: place.Place) -> bool {
+    var lacking = false;
+    match (catalog) {
+        Option.Some(known) => match (st.known.get(c.key)) {
+            Option.Some(k) => {
+                for t in offers.unread(known, p) {
+                    lacking = true;
+                    let name = "${t.schema}${SEP}${t.name}";
+                    if (k.asked.contains(name)) {
+                        continue;
+                    }
+                    k.asked.push(name);
+                    let password = password_of(st, c);
+                    let events = st.events;
+                    let reading = k.reading;
+                    let schema = t.schema;
+                    let table = t.name;
+                    let _f = spawn(fn() -> unit {
+                        let got = read_table(c, password, schema, table);
+                        send(
+                            events,
+                            read_event(
+                                Reading {
+                                    key: c.key,
+                                    name: c.name,
+                                    reading: reading,
+                                    table: true,
+                                    got: got
+                                }
+                            )
+                        );
+                    });
+                }
+            },
+            Option.None => { },
+        },
+        Option.None => { },
+    }
+    lacking
+}
+
+// What a fiber read, or that a statement wrote.
+fn learned(st: State, ev: Event) -> unit {
+    match (ev.wrote) {
+        Option.Some(key) => match (st.known.get(key)) {
+            Option.Some(k) => if (k.under_way) {
+                k.stale = true;
+            } else {
+                reread(st, key, k);
+            },
+            Option.None => { },
+        },
+        Option.None => { },
+    }
+    match (ev.read) {
+        Option.Some(r) => match (st.known.get(r.key)) {
+            // (A connection removed meanwhile has none.)
+            Option.Some(k) => if (k.reading == r.reading) {
+                if (r.table) { take_columns(k, r) } else { take_catalog(st, k, r) }
+            },
+            Option.None => { },
+        },
+        Option.None => { },
+    }
+}
+
+fn reread(st: State, key: string, k: Known) -> unit {
+    for c in st.conns {
+        if (c.key == key) {
+            read_again(st, c, k);
+            return;
+        }
+    }
+}
+
+fn take_catalog(st: State, k: Known, r: Reading) -> unit {
+    k.under_way = false;
+    k.asked = [];
+    match (r.got) {
+        Result.Ok(got) => {
+            k.catalog = Option.Some(got);
+            k.read_at = time.now();
+            k.failed_at = 0;
+            k.said_failed = false;
+            if (k.telling) {
+                note(
+                    "Databases: the completions of ${r.name} are up to date (${got.tables.len()} tables and views)"
+                );
+            }
+        },
+        Result.Err(e) => {
+            k.failed_at = time.now();
+            if (k.telling || !k.said_failed) {
+                note("Databases: no completions from ${r.name}: ${e}");
+            }
+            k.said_failed = true;
+        },
+    }
+    k.telling = false;
+    if (k.stale) {
+        reread(st, r.key, k);
+    }
+}
+
+fn take_columns(k: Known, r: Reading) -> unit {
+    match (r.got) {
+        Result.Ok(got) => match (k.catalog) {
+            Option.Some(known) => {
+                for t in got.tables {
+                    for mine in known.tables {
+                        if (mine.name == t.name && mine.schema == t.schema) {
+                            mine.columns = t.columns;
+                        }
+                    }
+                }
+            },
+            Option.None => { },
+        },
+        // The next catalog has them asked for again.
+        Result.Err(_e) => { },
+    }
+}
+
+// Databases: Refresh Completions: those of the connections used so far, so
+// that none is connected to that the reader did not open.
+fn refresh_completions(st: State) -> unit {
+    var any = false;
+    for c in st.conns {
+        match (st.known.get(c.key)) {
+            Option.Some(k) => {
+                any = true;
+                k.telling = true;
+                if (k.under_way && time.now() - k.started < READING_MS) {
+                    k.stale = true;
+                } else {
+                    read_again(st, c, k);
+                }
+            },
+            Option.None => { },
+        }
+    }
+    if (!any) {
+        note(
+            "Databases: nothing to refresh: a connection's completions are read when a query is opened on it"
+        );
+    }
+}
+
+fn read_event(r: Reading) -> Event {
+    Event {
+        input: Option.None,
+        answer: Option.None,
+        out: Option.None,
+        read: Option.Some(r),
+        wrote: Option.None
+    }
+}
+
+fn wrote_event(key: string) -> Event {
+    Event {
+        input: Option.None,
+        answer: Option.None,
+        out: Option.None,
+        read: Option.None,
+        wrote: Option.Some(key)
+    }
+}
+
+// Every table and view with its columns, in one query and a read-only
+// transaction. With more than `max` columns, the tables alone.
+fn read_catalog(c: Cfg, password: string, max: int) -> Result<offers.Catalog, string> {
+    let l = connect(c, password)?;
+    let got = catalog_of(l, c, max);
+    hang_up(l);
+    got
+}
+
+fn catalog_of(l: Link, c: Cfg, max: int) -> Result<offers.Catalog, string> {
+    let _ro = begin_read_only(l)?;
+    var path: [string] = [];
+    if (l.engine == "postgres") {
+        for row in query(l, "SELECT unnest(current_schemas(false))", [])? {
+            path.push(row[0].unwrap_or(""));
+        }
+    } else if (c.database != "") {
+        path = [c.database];
+    }
+    var read = query(l, "${catalog_sql(l.engine, "", true)} LIMIT ${max + 1}", [])?;
+    let partial = read.len() > max;
+    if (partial) {
+        read = query(l, "${catalog_sql(l.engine, "", false)} LIMIT ${max}", [])?;
+    }
+    Result.Ok(
+        offers.Catalog {
+            engine: l.engine,
+            path: path,
+            tables: offers.tables_of(read),
+            partial: partial
+        }
+    )
+}
+
+// One table, with its columns.
+fn read_table(
+    c: Cfg,
+    password: string,
+    schema: string,
+    table: string
+) -> Result<offers.Catalog, string> {
+    let l = connect(c, password)?;
+    let got = table_only(l, schema, table);
+    hang_up(l);
+    got
+}
+
+fn table_only(l: Link, schema: string, table: string) -> Result<offers.Catalog, string> {
+    let _ro = begin_read_only(l)?;
+    let names = if (l.engine == "postgres") {
+        "n.nspname = $1 AND c.relname = $2"
+    } else {
+        "t.table_schema = ? AND t.table_name = ?"
+    };
+    let read = query(l, catalog_sql(l.engine, " AND ${names}", true), [schema, table])?;
+    Result.Ok(
+        offers.Catalog {
+            engine: l.engine,
+            path: [],
+            tables: offers.tables_of(read),
+            partial: false
+        }
+    )
+}
+
+// The query offers.tables_of reads: a row per column of what the user may
+// see. PostgreSQL's own catalog has what information_schema leaves out:
+// materialized views, and a type's length.
+fn catalog_sql(engine: string, narrowed: string, with_columns: bool) -> string {
+    if (engine == "postgres") {
+        let columns = if (with_columns) {
+            "a.attname, format_type(a.atttypid, a.atttypmod), CASE WHEN a.attnotnull THEN '1' ELSE '0' END, pg_get_expr(d.adbin, d.adrelid), CASE WHEN a.attnum = ANY(i.indkey) THEN '1' ELSE '0' END"
+        } else {
+            "NULL::text, NULL::text, NULL::text, NULL::text, NULL::text"
+        };
+        let joins = if (with_columns) {
+            " LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary"
+        } else {
+            ""
+        };
+        let order = if (with_columns) { ", a.attnum" } else { "" };
+        return "SELECT n.nspname, c.relname, CASE WHEN c.relkind IN ('v', 'm') THEN '1' ELSE '0' END, ${columns} FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace${joins} WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_(toast|temp)' AND has_schema_privilege(n.oid, 'USAGE')${narrowed} ORDER BY n.nspname, c.relname${order}";
+    }
+    let columns = if (with_columns) {
+        "c.column_name, c.column_type, CASE WHEN c.is_nullable = 'NO' THEN '1' ELSE '0' END, c.column_default, CASE WHEN c.column_key = 'PRI' THEN '1' ELSE '0' END"
+    } else {
+        "NULL, NULL, NULL, NULL, NULL"
+    };
+    let joins = if (with_columns) {
+        " LEFT JOIN information_schema.columns c ON c.table_schema = t.table_schema AND c.table_name = t.table_name"
+    } else {
+        ""
+    };
+    let order = if (with_columns) { ", c.ordinal_position" } else { "" };
+    "SELECT t.table_schema, t.table_name, CASE WHEN t.table_type LIKE '%VIEW%' THEN '1' ELSE '0' END, ${columns} FROM information_schema.tables t${joins} WHERE t.table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')${narrowed} ORDER BY t.table_schema, t.table_name${order}"
+}
+
 // --- what is said to the agent ---
 
 fn schema_text(c: Cfg, password: string, only: string) -> string {
@@ -1638,7 +2110,9 @@ fn start_job(st: State, id: json.Json, title: string, work: fn() -> (string, boo
             Event {
                 input: Option.None,
                 answer: Option.Some((n, answer.0, answer.1)),
-                out: Option.None
+                out: Option.None,
+                read: Option.None,
+                wrote: Option.None
             }
         );
     });
@@ -1716,7 +2190,13 @@ fn note_text(text: string) -> string {
 }
 
 fn out_event(text: string) -> Event {
-    Event { input: Option.None, answer: Option.None, out: Option.Some(text) }
+    Event {
+        input: Option.None,
+        answer: Option.None,
+        out: Option.Some(text),
+        read: Option.None,
+        wrote: Option.None
+    }
 }
 
 fn notification(method: string, params: string) -> string {
