@@ -206,6 +206,10 @@ fn heard(st: State, msg: json.Json, method: string) -> unit {
         let context = json.member(params, "context").unwrap_or(json.Json.JNull);
         let path = json.get_string(context, "path").unwrap_or("");
         let node = json.get_string(context, "node").unwrap_or("");
+        if (command == "sqlite.refresh") {
+            tell("ray/refreshPanel", json.obj().field("panel", "sqlite.schema").render());
+            return;
+        }
         if (command == "sqlite.column_info") {
             column_info(st, node);
             return;
@@ -645,7 +649,23 @@ fn tree_children(st: State, params: json.Json) -> Result<string, string> {
     let node = json.get_string(params, "node").unwrap_or("");
     var nodes = json.arr();
     if (node == "") {
-        for db in find_dbs(st.folder) {
+        let found = find_dbs(st.folder);
+        if (found.len() == 0) {
+            // Said, with a way to look again: a database made later is not
+            // heard of.
+            let said = if (st.folder == "") {
+                "No folder is open"
+            } else {
+                "No database file in this folder (${DB_EXTENSIONS.join(", ")})"
+            };
+            nodes = nodes
+                .item(json.obj().field("id", "none").field("label", said))
+                .item(json.obj()
+                .field("id", "again")
+                .field("label", "Look again")
+                .field("command", "sqlite.refresh"));
+        }
+        for db in found {
             nodes = nodes.item(json.obj()
                 .field("id", "${DB_NODE}${db}")
                 .field("label", relative(st, db))

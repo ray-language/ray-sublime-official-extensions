@@ -2,7 +2,7 @@
 
 Browse and query PostgreSQL and MySQL databases from ray-sublime (0.1.37 or later).
 
-- **Databases: Add Connection…** asks for a URL —
+- **Databases: Add Connection…**, also the last row of the Databases panel, asks for a URL —
   `postgres://user@host:5432/database` or `mysql://user@host:3306/database`,
   with `?tls=true` for TLS — then the password (unless the URL has it) and a
   name. The connection and its password are kept in the system keychain, not

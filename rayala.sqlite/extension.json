@@ -1,13 +1,14 @@
 {
     "id": "rayala.sqlite",
     "name": "SQLite",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "icon": "icon.png",
     "description": "An example service in raylang: opens the project's SQLite databases in a table sheet, runs read-only queries, and gives the agent their schema.",
     "engines": { "ray-sublime": "^0.1.0" },
     "activation": [
         "onCommand:sqlite.browse",
         "onCommand:sqlite.query",
+        "onCommand:sqlite.refresh",
         "onTool:sqlite_schema",
         "onTool:sqlite_query",
         "onMention:@sqlite",
@@ -45,7 +46,8 @@
             { "id": "sqlite.open_table", "title": "SQLite: Open Table…", "run": "service" },
             { "id": "sqlite.column_info", "title": "SQLite: Column Info", "run": "service" },
             { "id": "sqlite.chart", "title": "SQLite: Chart…", "run": "service" },
-            { "id": "sqlite.query", "title": "SQLite: Run Query…", "run": "service" }
+            { "id": "sqlite.query", "title": "SQLite: Run Query…", "run": "service" },
+            { "id": "sqlite.refresh", "title": "SQLite: Refresh", "run": "service" }
         ],
         "menus": {
             "file_context": [{ "command": "sqlite.browse", "files": ["*.db", "*.sqlite", "*.sqlite3", "*.db3"] }]

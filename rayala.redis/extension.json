@@ -1,7 +1,7 @@
 {
     "id": "rayala.redis",
     "name": "Redis Inspector",
-    "version": "0.1.2",
+    "version": "0.1.3",
     "icon": "icon.png",
     "description": "Browse Redis: connections kept in the keychain, the keys in a panel grouped by prefix, a key's value as a table, a console for commands (read-only by default), and reading tools for the agent.",
     "engines": { "ray-sublime": "^0.1.26" },
@@ -35,7 +35,7 @@
             { "id": "redis.remove_connection", "title": "Redis: Remove Connection…", "run": "service" },
             { "id": "redis.console", "title": "Redis: Open a Console…", "run": "service" },
             { "id": "redis.refresh", "title": "Redis: Refresh", "run": "service" },
-            { "id": "redis.open", "title": "Redis: Show the Key", "run": "service" }
+            { "id": "redis.open", "title": "Redis: Show the Key", "run": "service", "opens": true }
         ],
         "settings": {
             "redis.read_only": {

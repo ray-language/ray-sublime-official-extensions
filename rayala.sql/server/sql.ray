@@ -373,7 +373,7 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
             if (node.starts_with(CONN_NODE) || node.starts_with(SCHEMA_NODE)) {
                 let parts = node.split(SEP);
                 let schema = if (parts.len() > 2) { parts[2] } else { "" };
-                open_query(st, parts[1], schema, "");
+                open_query(st, parts[1], schema, "", "");
             } else {
                 pick_conn(st, "query");
             }
@@ -385,6 +385,7 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
                     st,
                     c.name,
                     parts[2],
+                    parts[3],
                     "SELECT * FROM ${qualified(c.engine, parts[2], parts[3])};\n"
                 ),
                 Option.None => { },
@@ -706,7 +707,7 @@ fn pick_conn(st: State, then: string) -> unit {
         return;
     }
     if (then == "query" && st.conns.len() == 1) {
-        open_query(st, st.conns[0].name, "", "");
+        open_query(st, st.conns[0].name, "", "", "");
         return;
     }
     var items = json.arr();
@@ -726,7 +727,8 @@ fn pick_conn(st: State, then: string) -> unit {
 
 // A query sheet on a connection (and, in it, a schema): the reader writes,
 // the editor runs it here (ray/tableRows, `context` naming the connection).
-fn open_query(st: State, name: string, schema: string, text: string) -> unit {
+// One on a table is named after it: several are told apart by their tabs.
+fn open_query(st: State, name: string, schema: string, table: string, text: string) -> unit {
     let c = match (cfg_named(st, name)) {
         Option.Some(v) => v,
         Option.None => {
@@ -742,7 +744,13 @@ fn open_query(st: State, name: string, schema: string, text: string) -> unit {
     };
     // So that its completions are in by the first word.
     warm(st, c);
-    let where_ = if (schema == "") { c.name } else { "${c.name} · ${schema}" };
+    let where_ = if (table != "") {
+        "${table} · ${c.name}"
+    } else if (schema == "") {
+        c.name
+    } else {
+        "${c.name} · ${schema}"
+    };
     ask(
         st,
         "ray/openSheet",
@@ -879,7 +887,7 @@ fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
             Option.None => { },
         }
     } else if (w.purpose == "pick_query") {
-        open_query(st, json.get_string(result, "label").unwrap_or(""), "", "");
+        open_query(st, json.get_string(result, "label").unwrap_or(""), "", "", "");
     }
 }
 
@@ -1405,7 +1413,11 @@ fn conn_nodes(st: State) -> json.Arr {
             .field("detail", describe(c))
             .field("expandable", true));
     }
-    nodes
+    // Without it an empty panel says nothing of how to begin.
+    nodes.item(json.obj()
+        .field("id", "add")
+        .field("label", if (st.conns.len() == 0) { "Add a connection…" } else { "Add another…" })
+        .field("command", "sql.add_connection"))
 }
 
 // A connection's schemas (databases in MySQL), a schema's tables and views, a

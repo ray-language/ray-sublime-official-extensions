@@ -1,7 +1,7 @@
 {
     "id": "rayala.sql",
     "name": "PostgreSQL & MySQL",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "icon": "icon.png",
     "description": "Browse and query PostgreSQL and MySQL databases: a schema panel, query sheets paged and sorted by the server, read-only by default, and the schema and read-only queries for the agent. Passwords are kept in the system keychain.",
     "engines": { "ray-sublime": "^0.1.37" },
@@ -40,7 +40,7 @@
             { "id": "sql.add_connection", "title": "Databases: Add Connection…", "run": "service" },
             { "id": "sql.remove_connection", "title": "Databases: Remove Connection…", "run": "service" },
             { "id": "sql.query", "title": "Databases: New Query…", "run": "service" },
-            { "id": "sql.open_table", "title": "Databases: Query Table", "run": "service" },
+            { "id": "sql.open_table", "title": "Databases: Query Table", "run": "service", "opens": true },
             { "id": "sql.column_info", "title": "Databases: Column Info", "run": "service" },
             { "id": "sql.refresh_completions", "title": "Databases: Refresh Completions", "run": "service" }
         ],
