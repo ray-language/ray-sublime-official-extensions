@@ -8,7 +8,8 @@ a table, and a console for the commands you would type in `redis-cli`.
   `redis://:password@host`; an `@` or a `:` in it is written `%40`, `%3A`),
   and then for a name. They are kept in the keychain, passwords and all,
   never in a file. The connection is tried at once, so a wrong password is
-  said then. *Redis: Remove Connection…* forgets one.
+  said then. *Redis: Remove Connection…*, also in the menu of a
+  connection's row, forgets one.
 - **The Redis panel:** each connection, and under it its keys grouped by
   what stands before each `:` — `user:` with how many keys it holds, then
   `user:42:`, and so on — a level asked for when it is opened. A key shows

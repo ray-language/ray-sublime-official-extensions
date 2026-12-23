@@ -50,6 +50,8 @@ struct State {
     loaded: bool,
     fetching: bool,
     again: bool,
+    // The editor has asked the reader about the action being done.
+    confirmed: bool,
     fetched_at: int,
     // The panel has been drawn: the lists are kept fresh from then on.
     watched: bool,
@@ -161,6 +163,7 @@ fn main() -> int {
         loaded: false,
         fetching: false,
         again: false,
+        confirmed: false,
         fetched_at: 0,
         watched: false,
         parked: [],
@@ -354,6 +357,13 @@ pub fn words(said: string) -> [string] {
 
 fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
     if (method == "ray/treeChildren") {
+        // Refresh on the panel's header: what is kept is answered now, and
+        // the panel told when docker says otherwise.
+        if (json.get_bool(params, "refresh").unwrap_or(false)
+            && json.get_string(params, "node").unwrap_or("") == ""
+            && time.now() - st.fetched_at > 1000) {
+            start_fetch(st);
+        }
         reply(
             id,
             json.obj()
@@ -374,7 +384,12 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
         .unwrap_or("");
     if (arg != "" && node != "") {
         match (target_of(st, node)) {
-            Option.Some(w) => act(st, w, arg),
+            Option.Some(w) => {
+                st.confirmed = json.get_bool(json.member(params, "context").unwrap_or(json.Json.JNull), "confirmed")
+                    .unwrap_or(false);
+                act(st, w, arg);
+                st.confirmed = false;
+            },
             Option.None => {
                 note("Docker: that is no longer there");
                 start_fetch(st);
@@ -879,7 +894,7 @@ fn row(
                     item = item.field("inline", true);
                 }
                 if (a.danger) {
-                    item = item.field("danger", true);
+                    item = item.field("danger", true).field("confirm", what_goes(w));
                 }
                 list = list.item(item);
             }
@@ -888,6 +903,31 @@ fn row(
         Option.None => { },
     }
     n
+}
+
+// What is lost by a row's one action that cannot be undone, as the editor
+// asks about it.
+fn what_goes(w: Waiting) -> string {
+    let lost = if (w.kind == "container") {
+        "Remove ${w.name}, and what it wrote outside its volumes?"
+    } else if (w.kind == "project") {
+        "Stop and remove the containers and networks of ${w.name}?"
+    } else if (w.kind == "image") {
+        "Remove the image ${w.name}?"
+    } else if (w.kind == "volume") {
+        "Remove the volume ${w.name}, and everything in it?"
+    } else if (w.kind == "network") {
+        "Remove the network ${w.name}?"
+    } else if (w.kind == "containers") {
+        "Remove every stopped container?"
+    } else if (w.kind == "images") {
+        "Remove every dangling image (one with no name)?"
+    } else if (w.kind == "volumes") {
+        "Remove every volume no container uses, and what is in it?"
+    } else {
+        "Remove every network no container uses?"
+    };
+    "${lost} It cannot be undone."
 }
 
 pub fn anonymous_volume(name: string) -> bool {
@@ -1285,6 +1325,11 @@ fn act(st: State, w: Waiting, what: string) -> unit {
 
 // Asked a second time; docker is run with `run` only on yes.
 fn sure(st: State, question: string, yes: string, title: string, run: [string]) -> unit {
+    if (st.confirmed) {
+        // The editor asked, with the same words (ray-sublime 0.1.38).
+        start_job(st, "act", title, run, 300000, false);
+        return;
+    }
     ask(
         st,
         "ray/quickPick",

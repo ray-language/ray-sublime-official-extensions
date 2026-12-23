@@ -651,19 +651,17 @@ fn tree_children(st: State, params: json.Json) -> Result<string, string> {
     if (node == "") {
         let found = find_dbs(st.folder);
         if (found.len() == 0) {
-            // Said, with a way to look again: a database made later is not
-            // heard of.
+            // A database made later is not heard of: the header's refresh
+            // looks again.
             let said = if (st.folder == "") {
                 "No folder is open"
             } else {
                 "No database file in this folder (${DB_EXTENSIONS.join(", ")})"
             };
-            nodes = nodes
-                .item(json.obj().field("id", "none").field("label", said))
-                .item(json.obj()
-                .field("id", "again")
-                .field("label", "Look again")
-                .field("command", "sqlite.refresh"));
+            return Result.Ok(json.obj()
+                .field("nodes", nodes)
+                .field("empty", json.obj().field("text", said))
+                .render());
         }
         for db in found {
             nodes = nodes.item(json.obj()

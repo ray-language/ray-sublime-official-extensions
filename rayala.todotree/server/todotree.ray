@@ -208,6 +208,12 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
             }
         }
     } else if (method == "ray/treeChildren") {
+        // Refresh on the panel's header: the folder is read again, and the
+        // panel told when that is in.
+        if (json.get_bool(params, "refresh").unwrap_or(false)
+            && json.get_string(params, "node").unwrap_or("") == "") {
+            start_scan(st);
+        }
         reply(
             id,
             json.obj()

@@ -368,7 +368,12 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
                 Waiting { purpose: "url", cfg: no_cfg(), text: "" }
             );
         } else if (command == "sql.remove_connection") {
-            pick_conn(st, "remove");
+            // From a connection's row, which the editor asked about first.
+            if (node.starts_with(CONN_NODE)) {
+                forget_connection(st, node.split(SEP)[1]);
+            } else {
+                pick_conn(st, "remove");
+            }
         } else if (command == "sql.query") {
             if (node.starts_with(CONN_NODE) || node.starts_with(SCHEMA_NODE)) {
                 let parts = node.split(SEP);
@@ -398,7 +403,10 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
     } else if (method == "ray/treeChildren") {
         let node = json.get_string(params, "node").unwrap_or("");
         if (node == "") {
-            reply(id, json.obj().field("nodes", conn_nodes(st)).render());
+            reply(
+                id,
+                json.obj().field("nodes", conn_nodes(st)).field("empty", no_conns()).render()
+            );
             return;
         }
         // A node under a connection talks to the server: in a fiber.
@@ -701,6 +709,33 @@ fn describe(c: Cfg) -> string {
     "${kind} · ${c.user}@${c.host}:${c.port}${db}${tls}"
 }
 
+// A connection taken off the list, and its password out of the keychain.
+fn forget_connection(st: State, name: string) -> unit {
+    match (cfg_named(st, name)) {
+        Option.Some(c) => {
+            var kept: [Cfg] = [];
+            for other in st.conns {
+                if (other.name != name) {
+                    kept.push(other);
+                }
+            }
+            st.conns = kept;
+            st.passwords.remove(c.key);
+            st.known.remove(c.key);
+            save_list(st);
+            ask(
+                st,
+                "ray/setSecret",
+                json.obj().field("name", c.key).field("value", "").render(),
+                Waiting { purpose: "forgot", cfg: c, text: "" }
+            );
+            tell("ray/refreshPanel", json.obj().field("panel", "sql.schema").render());
+            note("Databases: ${name} removed");
+        },
+        Option.None => { },
+    }
+}
+
 fn pick_conn(st: State, then: string) -> unit {
     if (st.conns.len() == 0) {
         note("Databases: there is no connection yet (Databases: Add Connection…)");
@@ -862,30 +897,7 @@ fn answered(st: State, w: Waiting, result: json.Json, failed: bool) -> unit {
         };
         add_connection(st, c, w.text);
     } else if (w.purpose == "pick_remove") {
-        let name = json.get_string(result, "label").unwrap_or("");
-        match (cfg_named(st, name)) {
-            Option.Some(c) => {
-                var kept: [Cfg] = [];
-                for other in st.conns {
-                    if (other.name != name) {
-                        kept.push(other);
-                    }
-                }
-                st.conns = kept;
-                st.passwords.remove(c.key);
-                st.known.remove(c.key);
-                save_list(st);
-                ask(
-                    st,
-                    "ray/setSecret",
-                    json.obj().field("name", c.key).field("value", "").render(),
-                    Waiting { purpose: "forgot", cfg: c, text: "" }
-                );
-                tell("ray/refreshPanel", json.obj().field("panel", "sql.schema").render());
-                note("Databases: ${name} removed");
-            },
-            Option.None => { },
-        }
+        forget_connection(st, json.get_string(result, "label").unwrap_or(""));
     } else if (w.purpose == "pick_query") {
         open_query(st, json.get_string(result, "label").unwrap_or(""), "", "", "");
     }
@@ -1411,13 +1423,30 @@ fn conn_nodes(st: State) -> json.Arr {
             .field("id", "${CONN_NODE}${c.name}")
             .field("label", c.name)
             .field("detail", describe(c))
-            .field("expandable", true));
+            .field("expandable", true)
+            .field("actions", json.arr()
+            .item(json.obj()
+            .field("command", "sql.remove_connection")
+            .field("title", "Remove Connection…")
+            .field("icon", "trash")
+            .field("danger", true)
+            .field("confirm", "Remove the connection ${c.name}? Its password is taken out of the keychain; the database is not touched."))));
     }
-    // Without it an empty panel says nothing of how to begin.
-    nodes.item(json.obj()
-        .field("id", "add")
-        .field("label", if (st.conns.len() == 0) { "Add a connection…" } else { "Add another…" })
-        .field("command", "sql.add_connection"))
+    if (st.conns.len() > 0) {
+        nodes = nodes.item(json.obj()
+            .field("id", "add")
+            .field("label", "Add another…")
+            .field("command", "sql.add_connection"));
+    }
+    nodes
+}
+
+// What the panel says, and offers, before there is any.
+fn no_conns() -> json.Obj {
+    json.obj()
+        .field("text", "No connections yet")
+        .field("actions", json.arr()
+        .item(json.obj().field("command", "sql.add_connection").field("title", "Add a Connection…")))
 }
 
 // A connection's schemas (databases in MySQL), a schema's tables and views, a

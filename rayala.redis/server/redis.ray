@@ -484,7 +484,7 @@ fn ran(st: State, command: string, node: string) -> unit {
     } else if (command == "redis.console" || command == "redis.remove_connection") {
         if (parts.len() >= 2 && (parts[0] == "conn" || parts[0] == "console")) {
             chosen(st, command, parts[1]);
-        } else if (st.conns.len() == 1) {
+        } else if (st.conns.len() == 1 && command == "redis.console") {
             chosen(st, command, st.conns[0].name);
         } else if (st.conns.len() == 0) {
             note("Redis: there are no connections (Redis: Add Connection…)");
@@ -726,13 +726,26 @@ fn tree_asked(st: State, id: json.Json, node: string) -> unit {
                 .field("id", "conn${SEP}${c.name}")
                 .field("label", c.name)
                 .field("detail", where_of(c))
-                .field("expandable", true));
+                .field("expandable", true)
+                .field("actions", json.arr()
+                .item(json.obj()
+                .field("command", "redis.remove_connection")
+                .field("title", "Remove Connection…")
+                .field("icon", "trash")
+                .field("danger", true)
+                .field("confirm", "Remove the connection ${c.name}? Its password is taken out of the keychain; the server is not touched."))));
         }
-        nodes = nodes.item(json.obj()
-            .field("id", "add")
-            .field("label", if (st.conns.len() == 0) { "Add a connection…" } else { "Add another…" })
-            .field("command", "redis.add_connection"));
-        reply(id, json.obj().field("nodes", nodes).render());
+        if (st.conns.len() > 0) {
+            nodes = nodes.item(json.obj()
+                .field("id", "add")
+                .field("label", "Add another…")
+                .field("command", "redis.add_connection"));
+        }
+        let none = json.obj()
+            .field("text", "No connections yet")
+            .field("actions", json.arr()
+            .item(json.obj().field("command", "redis.add_connection").field("title", "Add a Connection…")));
+        reply(id, json.obj().field("nodes", nodes).field("empty", none).render());
         return;
     }
     // "conn" SEP name, or "dir" SEP name SEP prefix.
