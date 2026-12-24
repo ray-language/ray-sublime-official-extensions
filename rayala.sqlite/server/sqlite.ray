@@ -47,6 +47,11 @@ import db/sqlite;
 struct State {
     folder: string,
     row_limit: int,
+    // The databases of the project, as the editor says (find_dbs), and what
+    // was asked before it had said.
+    dbs: [string],
+    listed: bool,
+    parked: [Parked],
     // The database the reader last chose: SQLite: Run Query… asks of it.
     last_db: string,
     next_id: int,
@@ -76,6 +81,12 @@ struct Job {
     said: int,
 }
 
+struct Parked {
+    id: json.Json,
+    method: string,
+    params: json.Json,
+}
+
 // "pick_db" (then what it was picked for: its sheet, or a query sheet on
 // it), "shown" and "opened" (the editor saying it did).
 struct Waiting {
@@ -96,10 +107,6 @@ struct Rows {
 
 const DB_EXTENSIONS: [string] = [".db", ".sqlite", ".sqlite3", ".db3"];
 
-const SKIP_DIRS: [string] = ["node_modules", "target", "dist", "build", "__pycache__"];
-
-const MAX_DEPTH: int = 5;
-
 const MAX_DATABASES: int = 50;
 
 const CELL_IN_TEXT: int = 200;
@@ -112,6 +119,9 @@ fn main() -> int {
     let st = State {
         folder: "",
         row_limit: 100,
+        dbs: [],
+        listed: false,
+        parked: [],
         last_db: "",
         next_id: 1,
         waiting: Map.new(),
@@ -196,6 +206,36 @@ fn heard(st: State, msg: json.Json, method: string) -> unit {
         st.folder = json.get_string(params, "folder").unwrap_or("");
         take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
         reply(id, "{\"capabilities\": {}}");
+        find_dbs(st, "");
+    } else if (method == "ray/didChangeFiles") {
+        // One made or taken away: the panel lists them. What is written in
+        // one changes nothing there until it is looked at.
+        let gone = paths_in(params, "deleted");
+        let made = paths_in(params, "created");
+        if (st.listed && gone.len() + made.len() > 0) {
+            var kept: [string] = [];
+            for db in st.dbs {
+                if (!gone.contains(db) && !made.contains(db)) {
+                    kept.push(db);
+                }
+            }
+            st.dbs = (kept + made).sort();
+            tell("ray/refreshPanel", json.obj().field("panel", "sqlite.schema").render());
+        }
+    } else if (method == "ray/treeChildren"
+        && json.get_bool(params, "refresh").unwrap_or(false)
+        && json.get_string(params, "node").unwrap_or("") == ""
+        && st.listed) {
+        // Refresh on the panel's header: looked for again, and then answered.
+        st.listed = false;
+        st.parked.push(Parked { id: id, method: "ray/treeChildren", params: json.Json.JNull });
+        find_dbs(st, "");
+    } else if (!st.listed
+        && (method == "ray/runCommand"
+            || method == "ray/treeChildren"
+            || method == "ray/callTool"
+            || method == "ray/resolveMention")) {
+        st.parked.push(Parked { id: id, method: method, params: params });
     } else if (method == "ray/didChangeSettings") {
         take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
     } else if (method == "ray/runCommand") {
@@ -207,7 +247,7 @@ fn heard(st: State, msg: json.Json, method: string) -> unit {
         let path = json.get_string(context, "path").unwrap_or("");
         let node = json.get_string(context, "node").unwrap_or("");
         if (command == "sqlite.refresh") {
-            tell("ray/refreshPanel", json.obj().field("panel", "sqlite.schema").render());
+            find_dbs(st, "refresh");
             return;
         }
         if (command == "sqlite.column_info") {
@@ -375,7 +415,7 @@ fn choose_db(st: State, given: string, then: string) -> unit {
         chosen_db(st, given, then);
         return;
     }
-    let found = find_dbs(st.folder);
+    let found = st.dbs;
     if (found.len() == 0) {
         note("SQLite: no database in the project (${DB_EXTENSIONS.join(", ")})");
         return;
@@ -450,6 +490,10 @@ fn chosen_db(st: State, db: string, then: string) -> unit {
 
 // A choice came back (null when the reader dismissed it).
 fn answered(st: State, w: Waiting, result: json.Json) -> unit {
+    if (w.purpose == "files") {
+        listed(st, paths_in(result, "files"), w.then);
+        return;
+    }
     if (json.is_null(result)) {
         return;
     }
@@ -649,10 +693,8 @@ fn tree_children(st: State, params: json.Json) -> Result<string, string> {
     let node = json.get_string(params, "node").unwrap_or("");
     var nodes = json.arr();
     if (node == "") {
-        let found = find_dbs(st.folder);
+        let found = st.dbs;
         if (found.len() == 0) {
-            // A database made later is not heard of: the header's refresh
-            // looks again.
             let said = if (st.folder == "") {
                 "No folder is open"
             } else {
@@ -886,37 +928,52 @@ fn query_rows(db: string, sql: string, params: json.Json) -> Result<string, stri
 
 // --- the databases ---
 
-// The project's database files, by extension, a few levels deep, leaving out
-// hidden folders and the usual build and dependency ones.
-fn find_dbs(folder: string) -> [string] {
-    var out: [string] = [];
-    if (folder != "") {
-        walk(folder, 0, out);
+// Asks the editor for the project's database files, and to hear of new ones.
+// They are seldom in the repository, and the sidebar leaves *.db out: those
+// too ("hidden").
+fn find_dbs(st: State, then: string) -> unit {
+    var patterns = json.arr();
+    for ext in DB_EXTENSIONS {
+        patterns = patterns.item("*${ext}");
     }
-    out
+    ask(
+        st,
+        "ray/findFiles",
+        json.obj()
+            .field("patterns", patterns)
+            .field("hidden", true)
+            .field("limit", MAX_DATABASES)
+            .field("watch", true)
+            .render(),
+        Waiting { purpose: "files", db: "", table: "", then: then }
+    );
 }
 
-fn walk(dir: string, depth: int, out: [string]) -> unit {
-    if (depth > MAX_DEPTH || out.len() >= MAX_DATABASES) {
-        return;
+fn listed(st: State, found: [string], then: string) -> unit {
+    st.dbs = found.sort();
+    st.listed = true;
+    let parked = st.parked;
+    st.parked = [];
+    for p in parked {
+        heard(
+            st,
+            json.parse(json.obj().field("id", p.id).field("params", p.params).render())
+                .unwrap_or(json.Json.JNull),
+            p.method
+        );
     }
-    let names = match (fs.list_dir(dir)) {
-        Result.Ok(v) => v,
-        Result.Err(_e) => {
-            return;
-        },
-    };
-    for name in names {
-        if (name.starts_with(".") || SKIP_DIRS.contains(name)) {
-            continue;
-        }
-        let path = "${dir}/${name}";
-        if (fs.is_dir(path)) {
-            walk(path, depth + 1, out);
-        } else if (is_db(path) && out.len() < MAX_DATABASES) {
-            out.push(path);
-        }
+    if (then == "refresh") {
+        tell("ray/refreshPanel", json.obj().field("panel", "sqlite.schema").render());
     }
+}
+
+// Files that came, changed or went, in the editor's words.
+fn paths_in(params: json.Json, name: string) -> [string] {
+    var out: [string] = [];
+    for v in json.get_array(params, name).unwrap_or([]) {
+        out.push(json.as_string(v).unwrap_or(""));
+    }
+    out
 }
 
 fn is_db(path: string) -> bool {
@@ -1075,7 +1132,7 @@ fn rows_text(r: Rows) -> string {
 }
 
 fn mention_text(st: State) -> string {
-    let found = find_dbs(st.folder);
+    let found = st.dbs;
     if (found.len() == 0) {
         return "There is no SQLite database in the project.";
     }

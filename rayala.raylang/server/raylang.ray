@@ -32,6 +32,11 @@ struct State {
     test_on_save: bool,
     next_id: int,
     waiting: Map<int, Waiting>,
+    // The folder's .ray files, relative to it, as the editor says
+    // (find_files), and the panel's questions from before it had said.
+    files: [string],
+    listed: bool,
+    parked: [Parked],
     events: Channel<Event>,
     // How each test last went, by "<file>\u{1}<name>".
     results: Map<string, Outcome>,
@@ -39,6 +44,8 @@ struct State {
     // how many seconds of it the reader has been told.
     proc: Option<process.Proc>,
     run_title: string,
+    // The editor's command that started them, -1 for a save.
+    request: int,
     started: int,
     said: int,
     // The reader stopped the run under way.
@@ -61,6 +68,11 @@ struct Waiting {
     purpose: string,
 }
 
+struct Parked {
+    id: json.Json,
+    params: json.Json,
+}
+
 struct Outcome {
     ok: bool,
     detail: string,
@@ -76,8 +88,6 @@ struct Test {
 
 const SEP: string = "\u{1}";
 
-const SKIP_DIRS: [string] = ["node_modules", "target", "dist", "build", "bundle"];
-
 const DEFAULT_COMMAND: string = "ray test \${file} \${filter}";
 
 fn main() -> int {
@@ -89,10 +99,14 @@ fn main() -> int {
         test_on_save: false,
         next_id: 1,
         waiting: Map.new(),
+        files: [],
+        listed: false,
+        parked: [],
         events: Channel.new(),
         results: Map.new(),
         proc: Option.None,
         run_title: "",
+        request: -1,
         started: 0,
         said: 0,
         stopped: false
@@ -181,6 +195,9 @@ fn heard(st: State, msg: json.Json, method: string) -> unit {
         st.folder = json.get_string(params, "folder").unwrap_or("");
         take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
         reply(id, "{\"capabilities\": {}}");
+        find_files(st);
+    } else if (method == "ray/didChangeFiles") {
+        files_changed(st, params);
     } else if (method == "ray/didChangeSettings") {
         take_settings(st, json.member(params, "settings").unwrap_or(json.Json.JNull));
     } else if (method == "ray/didSave") {
@@ -188,14 +205,23 @@ fn heard(st: State, msg: json.Json, method: string) -> unit {
         if (st.test_on_save && path.ends_with(".ray") && is_project(st)) {
             let rel = relative(st, path);
             if (tests_in("${st.folder}/${rel}").len() > 0 && st.proc.is_none()) {
-                run_tests(st, rel, "");
+                run_tests(st, rel, "", -1);
             }
         }
     } else if (method == "ray/runCommand") {
         reply(id, "null");
         let command = json.get_string(params, "command").unwrap_or("");
         let context = json.member(params, "context").unwrap_or(json.Json.JNull);
-        run_command(st, command, context);
+        run_command(st, command, context, json.as_int(id).unwrap_or(-1));
+    } else if (method == "ray/treeChildren"
+        && (!st.listed || json.get_bool(params, "refresh").unwrap_or(false))) {
+        // Answered when the editor has said which files there are; Refresh
+        // on the panel's header asks it again.
+        if (st.listed) {
+            st.listed = false;
+            find_files(st);
+        }
+        st.parked.push(Parked { id: id, params: params });
     } else if (method == "ray/treeChildren") {
         reply(
             id,
@@ -254,7 +280,7 @@ fn is_project(st: State) -> bool {
     st.folder != "" && fs.is_file("${st.folder}/ray.toml")
 }
 
-fn run_command(st: State, command: string, context: json.Json) -> unit {
+fn run_command(st: State, command: string, context: json.Json, request: int) -> unit {
     let node = json.get_string(context, "node").unwrap_or("");
     let path = json.get_string(context, "path").unwrap_or("");
     if (command == "raylang.lookup") {
@@ -282,7 +308,7 @@ fn run_command(st: State, command: string, context: json.Json) -> unit {
         }
         stop_tests(st);
     } else if (command == "raylang.run_all") {
-        run_tests(st, "", "");
+        run_tests(st, "", "", request);
     } else if (command == "raylang.run_file") {
         let rel = if (node.starts_with("runfile${SEP}")) {
             node.substring("runfile${SEP}".len(), node.len())
@@ -293,7 +319,7 @@ fn run_command(st: State, command: string, context: json.Json) -> unit {
             note("raylang: run it from a .ray file, or from the raylang panel");
             return;
         }
-        run_tests(st, rel, "");
+        run_tests(st, rel, "", request);
     } else if (command == "raylang.run_test") {
         if (path == "" || !path.ends_with(".ray")) {
             note("raylang: put the caret in a test of a .ray file");
@@ -304,7 +330,7 @@ fn run_command(st: State, command: string, context: json.Json) -> unit {
         let line = json.get_int(start, "line").unwrap_or(0);
         let rel = relative(st, path);
         match (test_at(tests_in("${st.folder}/${rel}"), line)) {
-            Option.Some(t) => run_tests(st, rel, t.name),
+            Option.Some(t) => run_tests(st, rel, t.name, request),
             Option.None => note("raylang: the caret is not in a @test function"),
         }
     } else if (command == "raylang.open_test" && node.starts_with("test${SEP}")) {
@@ -395,6 +421,27 @@ fn run_command(st: State, command: string, context: json.Json) -> unit {
 
 // An answer from the editor (null when the reader dismissed it).
 fn answered(st: State, w: Waiting, result: json.Json) -> unit {
+    if (w.purpose == "files") {
+        st.files = [];
+        for path in paths_in(result, "files") {
+            let rel = own_file(st, path);
+            if (rel != "") {
+                st.files.push(rel);
+            }
+        }
+        st.listed = true;
+        let parked = st.parked;
+        st.parked = [];
+        for p in parked {
+            reply(
+                p.id,
+                json.obj()
+                    .field("nodes", tree_children(st, json.get_string(p.params, "node").unwrap_or("")))
+                    .render()
+            );
+        }
+        return;
+    }
     if (json.is_null(result) || w.purpose == "shown" || w.purpose == "opened") {
         return;
     }
@@ -513,11 +560,12 @@ fn doc_text(folder: string, symbol: string) -> Result<string, string> {
 // The project's .ray files with @test functions, relative to the folder:
 // tests/ first, then the rest.
 fn test_files(st: State) -> [string] {
-    var found: [string] = [];
-    walk(st.folder, "", 0, found);
     var first: [string] = [];
     var rest: [string] = [];
-    for f in found {
+    for f in st.files {
+        if (tests_in("${st.folder}/${f}").len() == 0) {
+            continue;
+        }
         if (f.starts_with("tests/")) {
             first.push(f);
         } else {
@@ -532,29 +580,65 @@ fn test_files(st: State) -> [string] {
     first
 }
 
-fn walk(root: string, rel: string, depth: int, out: [string]) -> unit {
-    if (depth > 6 || out.len() >= 500) {
+// Asks the editor for the .ray files, and to hear of what becomes of them.
+fn find_files(st: State) -> unit {
+    ask(
+        st,
+        "ray/findFiles",
+        json.obj().field("patterns", json.arr().item("*.ray")).field("watch", true).render(),
+        Waiting { purpose: "files" }
+    );
+}
+
+// A file of the open folder, relative to it; "" for another folder's of the
+// project, or one a tool keeps in a folder of its own (.ray-deps).
+fn own_file(st: State, path: string) -> string {
+    let rel = relative(st, path);
+    if (rel == "" || rel.starts_with("/") || rel.starts_with(".") || rel.contains("/.")) {
+        return "";
+    }
+    rel
+}
+
+fn files_changed(st: State, params: json.Json) -> unit {
+    if (!st.listed) {
         return;
     }
-    let dir = if (rel == "") { root } else { "${root}/${rel}" };
-    let names = match (fs.list_dir(dir)) {
-        Result.Ok(v) => v,
-        Result.Err(_e) => {
-            return;
-        },
-    };
-    for name in names {
-        if (name.starts_with(".") || SKIP_DIRS.contains(name)) {
-            continue;
+    var shown = false;
+    let gone = paths_in(params, "deleted");
+    if (gone.len() > 0) {
+        var kept: [string] = [];
+        for f in st.files {
+            if (!gone.contains("${st.folder}/${f}")) {
+                kept.push(f);
+            }
         }
-        let child = if (rel == "") { name } else { "${rel}/${name}" };
-        let path = "${root}/${child}";
-        if (fs.is_dir(path)) {
-            walk(root, child, depth + 1, out);
-        } else if (name.ends_with(".ray") && tests_in(path).len() > 0) {
-            out.push(child);
+        st.files = kept;
+        shown = true;
+    }
+    for path in paths_in(params, "created") {
+        let rel = own_file(st, path);
+        if (rel != "" && !st.files.contains(rel)) {
+            st.files.push(rel);
+            shown = true;
         }
     }
+    // A test written, or taken out of its file.
+    if (paths_in(params, "changed").len() > 0) {
+        shown = true;
+    }
+    if (shown) {
+        tell("ray/refreshPanel", json.obj().field("panel", "raylang.project").render());
+    }
+}
+
+// Files that came, changed or went, in the editor's words.
+fn paths_in(params: json.Json, name: string) -> [string] {
+    var out: [string] = [];
+    for v in json.get_array(params, name).unwrap_or([]) {
+        out.push(json.as_string(v).unwrap_or(""));
+    }
+    out
 }
 
 // The @test functions of a file, in order.
@@ -616,7 +700,7 @@ pub fn command_words(command: string, file: string, filter: string) -> [string] 
     out
 }
 
-fn run_tests(st: State, file: string, filter: string) -> unit {
+fn run_tests(st: State, file: string, filter: string, request: int) -> unit {
     if (st.proc.is_some()) {
         note("raylang: tests are already running (raylang: Stop the Tests)");
         return;
@@ -640,6 +724,7 @@ fn run_tests(st: State, file: string, filter: string) -> unit {
         },
     };
     st.proc = Option.Some(p);
+    st.request = request;
     st.started = time.now();
     st.said = 0;
     st.stopped = false;
@@ -694,15 +779,15 @@ fn tell_progress(st: State) -> unit {
     let seconds = (time.now() - st.started) / 1000;
     if (seconds > st.said) {
         st.said = seconds;
-        tell(
-            "ray/progress",
-            json.obj()
-                .field("token", "tests")
-                .field("title", st.run_title)
-                .field("message", "${seconds} s")
-                .field("cancellable", true)
-                .render()
-        );
+        var under_way = json.obj()
+            .field("token", "tests")
+            .field("title", st.run_title)
+            .field("message", "${seconds} s")
+            .field("cancellable", true);
+        if (st.request >= 0) {
+            under_way = under_way.field("request", st.request);
+        }
+        tell("ray/progress", under_way.render());
     }
 }
 

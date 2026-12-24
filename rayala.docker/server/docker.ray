@@ -52,6 +52,9 @@ struct State {
     again: bool,
     // The editor has asked the reader about the action being done.
     confirmed: bool,
+    // The editor's command being served, -1 for none: the work it starts is
+    // told with it, and its row shows it.
+    request: int,
     fetched_at: int,
     // The panel has been drawn: the lists are kept fresh from then on.
     watched: bool,
@@ -126,10 +129,12 @@ struct Waiting {
     name: string,
     // What docker is run with once the reader says yes (purpose "sure").
     run: [string],
+    // The command it was asked for (ask).
+    request: int,
 }
 
 fn waiting(purpose: string, kind: string, id: string, name: string) -> Waiting {
-    Waiting { purpose: purpose, kind: kind, id: id, name: name, run: [] }
+    Waiting { purpose: purpose, kind: kind, id: id, name: name, run: [], request: -1 }
 }
 
 struct Parked {
@@ -164,6 +169,7 @@ fn main() -> int {
         fetching: false,
         again: false,
         confirmed: false,
+        request: -1,
         fetched_at: 0,
         watched: false,
         parked: [],
@@ -267,11 +273,13 @@ fn main() -> int {
 fn heard(st: State, msg: json.Json, method: string) -> unit {
     let id = json.member(msg, "id").unwrap_or(json.Json.JNull);
     let params = json.member(msg, "params").unwrap_or(json.Json.JNull);
+    st.request = if (method == "ray/runCommand") { json.as_int(id).unwrap_or(-1) } else { -1 };
     if (method == "") {
         let asked = json.get_int(msg, "id").unwrap_or(-1);
         match (st.waiting.get(asked)) {
             Option.Some(w) => {
                 st.waiting.remove(asked);
+                st.request = w.request;
                 match (json.member(msg, "error")) {
                     Option.None => answered(st, w, json.member(msg, "result").unwrap_or(json.Json.JNull)),
                     Option.Some(e) => {
@@ -543,6 +551,11 @@ fn listed(st: State, found: Listing) -> unit {
     let parked = st.parked;
     st.parked = [];
     for p in parked {
+        st.request = if (p.method == "ray/runCommand") {
+            json.as_int(p.id).unwrap_or(-1)
+        } else {
+            -1
+        };
         serve(st, p.id, p.method, p.params);
     }
     if (!first && signature(st) != before) {
@@ -1337,7 +1350,7 @@ fn sure(st: State, question: string, yes: string, title: string, run: [string]) 
             .field("title", question)
             .field("items", json.arr().item(choice("Keep It", "keep")).item(choice(yes, "go")))
             .render(),
-        Waiting { purpose: "sure", kind: "", id: "", name: title, run: run }
+        Waiting { purpose: "sure", kind: "", id: "", name: title, run: run, request: -1 }
     );
 }
 
@@ -1408,13 +1421,13 @@ fn start_job(
 ) -> unit {
     let token = "docker-${st.next_job}";
     st.next_job = st.next_job + 1;
-    tell(
-        "ray/progress",
-        json.obj()
-            .field("token", token)
-            .field("title", if (kind == "act") { "docker ${title}" } else { "docker ${kind} ${title}" })
-            .render()
-    );
+    var under_way = json.obj()
+        .field("token", token)
+        .field("title", if (kind == "act") { "docker ${title}" } else { "docker ${kind} ${title}" });
+    if (st.request >= 0) {
+        under_way = under_way.field("request", st.request);
+    }
+    tell("ray/progress", under_way.render());
     let cmd = st.cmd;
     let events = st.events;
     let _f = spawn(fn() -> unit {
@@ -1619,6 +1632,7 @@ pub fn strip_ansi(text: string) -> string {
 fn ask(st: State, method: string, params: string, w: Waiting) -> unit {
     let id = st.next_id;
     st.next_id = st.next_id + 1;
+    w.request = st.request;
     st.waiting.insert(id, w);
     say(
         "{\"jsonrpc\": \"2.0\", \"id\": ${id}, \"method\": ${quoted(method)}, \"params\": ${params}}"

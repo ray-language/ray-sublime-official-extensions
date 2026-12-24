@@ -351,11 +351,16 @@ fn heard(st: State, msg: json.Json, method: string) -> unit {
 // A request that needs the connections, which are in.
 fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
     if (method == "ray/runCommand") {
-        // Answered at once: what follows waits on the reader.
-        reply(id, "null");
         let command = json.get_string(params, "command").unwrap_or("");
         let context = json.member(params, "context").unwrap_or(json.Json.JNull);
         let node = json.get_string(context, "node").unwrap_or("");
+        if (command == "sql.column_info") {
+            // Answered when the server has said: its row shows the wait.
+            column_info(st, id, node);
+            return;
+        }
+        // Answered at once: what follows waits on the reader.
+        reply(id, "null");
         if (command == "sql.add_connection") {
             ask(
                 st,
@@ -395,8 +400,6 @@ fn serve(st: State, id: json.Json, method: string, params: json.Json) -> unit {
                 ),
                 Option.None => { },
             }
-        } else if (command == "sql.column_info") {
-            column_info(st, node);
         } else if (command == "sql.refresh_completions") {
             refresh_completions(st);
         }
@@ -1561,18 +1564,21 @@ fn primary_key(l: Link, schema: string, table: string) -> [string] {
 }
 
 // A column of the panel, clicked: what the server says about it, in a detail.
-fn column_info(st: State, node: string) -> unit {
+fn column_info(st: State, id: json.Json, node: string) -> unit {
     if (!node.starts_with(COLUMN_NODE)) {
         note("Databases: pick a column in the Databases panel to see it");
+        reply(id, "null");
         return;
     }
     let parts = node.split(SEP);
     if (parts.len() < 5) {
+        reply(id, "null");
         return;
     }
     let c = match (cfg_named(st, parts[1])) {
         Option.Some(v) => v,
         Option.None => {
+            reply(id, "null");
             return;
         },
     };
@@ -1581,12 +1587,12 @@ fn column_info(st: State, node: string) -> unit {
     let table = parts[3];
     let column = parts[4];
     let events = st.events;
-    let _f = spawn(fn() -> unit {
+    start_job(st, id, "Reading ${table}.${column}", fn() -> (string, bool) {
         let l = match (connect(c, password)) {
             Result.Ok(v) => v,
             Result.Err(e) => {
                 send(events, out_event(note_text("Databases: ${e}")));
-                return;
+                return ("null", true);
             },
         };
         let keys = primary_key(l, schema, table);
@@ -1636,6 +1642,7 @@ fn column_info(st: State, node: string) -> unit {
             },
             Result.Err(e) => send(events, out_event(note_text("Databases: ${e}"))),
         }
+        ("null", true)
     });
 }
 

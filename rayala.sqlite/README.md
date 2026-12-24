@@ -6,7 +6,7 @@ an extension's service can draw (PLAN.md 9.4, F3a and F3b), in one place:
 | What | Where |
 |---|---|
 | A table sheet that `*.sqlite`, `*.db`, `*.sqlite3` and `*.db3` files open in, its rows paged and sorted by the service | `extension.json` → `sheets`, `ray/tableRows` |
-| A schema panel in the explorer: databases → tables → columns; with none in the folder it says so, and the refresh on its header (or *SQLite: Refresh*) finds one made since | `extension.json` → `panels` |
+| A schema panel in the explorer: databases → tables → columns; with none in the folder it says so, and one made or removed later is noticed; databases git ignores are listed too | `extension.json` → `panels` |
 | A query sheet where a read-only statement is written and run, its rows under it | *SQLite: Run Query…* |
 | A chart of a query, on the extension's own page | *SQLite: Chart…*, `ui/chart.html` |
 | Two read-only tools for the agent, `sqlite_schema` and `sqlite_query` | `extension.json` → `tools` |

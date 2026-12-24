@@ -30,6 +30,8 @@ struct State {
     // The task under way.
     proc: Option<process.Proc>,
     running: Job,
+    // The editor's command that started it, -1 when no row did.
+    request: int,
     started: int,
     said: int,
     stopped: bool,
@@ -80,6 +82,7 @@ fn main() -> int {
         events: Channel.new(),
         proc: Option.None,
         running: no_task(),
+        request: -1,
         started: 0,
         said: 0,
         stopped: false,
@@ -179,7 +182,7 @@ fn heard(st: State, msg: json.Json, method: string) -> unit {
                 let result = json.member(msg, "result").unwrap_or(json.Json.JNull);
                 if (purpose == "pick" && !json.is_null(result)) {
                     match (task_with(st, json.get_string(result, "task").unwrap_or(""))) {
-                        Option.Some(t) => run_task(st, t),
+                        Option.Some(t) => run_task(st, t, -1),
                         Option.None => { },
                     }
                 }
@@ -214,11 +217,11 @@ fn heard(st: State, msg: json.Json, method: string) -> unit {
             if (st.last.name == "") {
                 note("no task has been run yet");
             } else {
-                run_task(st, st.last);
+                run_task(st, st.last, -1);
             }
         } else if (command == "tasks.run_node" && node.starts_with("task${SEP}")) {
             match (task_with(st, node)) {
-                Option.Some(t) => run_task(st, t),
+                Option.Some(t) => run_task(st, t, json.as_int(id).unwrap_or(-1)),
                 Option.None => note("that task is gone"),
             }
         } else if (command == "tasks.run" || command == "tasks.run_node") {
@@ -383,7 +386,7 @@ pub fn package_scripts(text: string) -> [(string, string)] {
 
 // --- running one ---
 
-fn run_task(st: State, t: Job) -> unit {
+fn run_task(st: State, t: Job, request: int) -> unit {
     if (st.proc.is_some()) {
         note("${st.running.command.join(" ")} is still running (Tasks: Stop the Running Job)");
         return;
@@ -403,6 +406,7 @@ fn run_task(st: State, t: Job) -> unit {
     };
     st.proc = Option.Some(p);
     st.running = t;
+    st.request = request;
     st.last = t;
     st.started = time.now();
     st.said = 0;
@@ -547,15 +551,15 @@ fn tell_progress(st: State) -> unit {
     let seconds = (time.now() - st.started) / 1000;
     if (seconds > st.said) {
         st.said = seconds;
-        tell(
-            "ray/progress",
-            json.obj()
-                .field("token", "task")
-                .field("title", st.running.command.join(" "))
-                .field("message", lasted(seconds))
-                .field("cancellable", true)
-                .render()
-        );
+        var under_way = json.obj()
+            .field("token", "task")
+            .field("title", st.running.command.join(" "))
+            .field("message", lasted(seconds))
+            .field("cancellable", true);
+        if (st.request >= 0) {
+            under_way = under_way.field("request", st.request);
+        }
+        tell("ray/progress", under_way.render());
     }
 }
 

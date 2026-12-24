@@ -1,10 +1,10 @@
 {
     "id": "rayala.todotree",
     "name": "TODO Tree",
-    "version": "0.1.3",
+    "version": "0.1.4",
     "icon": "icon.png",
     "description": "The project's TODO, FIXME, HACK and XXX notes in a panel, by file; a note clicked opens it. Follows .gitignore, keeps up as files are saved, and lists them for the agent.",
-    "engines": { "ray-sublime": "^0.1.26" },
+    "engines": { "ray-sublime": "^0.1.39" },
     "activation": ["onPanel:todotree.notes", "onCommand:todotree.refresh", "onTool:todo_list"],
     "events": ["settings", "save"],
     "permissions": ["process", "files"],

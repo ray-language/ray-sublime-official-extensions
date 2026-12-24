@@ -5,16 +5,15 @@ a panel of the explorer.
 
 - **The TODOs panel:** each file with notes and how many; under it, each
   note with its line. A note clicked opens the file there.
-- **Which files:** the ones git knows and does not ignore (so `.gitignore`
-  is followed); in a folder that is not a repository, every file a few levels
-  deep, without hidden folders and the usual build ones. Lock files, minified
-  files, source maps, files over 1 MB and files that are not text are left
-  out.
+- **Which files:** the ones the editor lists: not what git ignores, nor what
+  the sidebar leaves out (`file_exclude_patterns`, `folder_exclude_patterns`).
+  Lock files, minified files, source maps, files over 1 MB and files that are
+  not text are left out.
 - **What counts:** the word in capitals, standing alone: `TODO:`,
   `FIXME(ana)`, `// XXX later`, but not `TODOS` or `my_TODO_list`. A line's
   first one is its note.
-- **Keeping up:** a file saved is read again. *TODO Tree: Refresh* reads
-  everything again (after a checkout, or a pull).
+- **Keeping up:** a file that comes, changes or goes is read again, whoever
+  wrote it: the editor, a terminal, a checkout.
 - **For the agent:** `todo_list`, the notes as `file:line: text`, optionally
   only under a path.
 
