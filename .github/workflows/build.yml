@@ -28,12 +28,18 @@ on:
         required: true
         default: "rayala.sql"
       ray:
-        description: "The raylang release to build with (a tag such as v1.27.132; empty for the latest)"
+        description: "The raylang release to build with (a tag such as v1.27.132; empty for the one in RAY_VERSION)"
         required: false
         default: ""
 
 permissions:
   contents: read
+
+# The raylang release the extensions are built with: one that is known to
+# build them, and has its packages for every platform. The latest may be
+# minutes old and still lack some. Raise it by hand.
+env:
+  RAY_VERSION: v1.27.138
 
 jobs:
   # Which extension: the run's input, or the tag's id (all of it but what
@@ -102,11 +108,11 @@ jobs:
         if: steps.programs.outputs.any == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          RAY_TAG: ${{ inputs.ray }}
+          RAY_TAG: ${{ inputs.ray || env.RAY_VERSION }}
         run: |
           dir="$RUNNER_TEMP/ray"
           mkdir -p "$dir"
-          gh release download $RAY_TAG --repo ray-language/raylang --pattern "${{ matrix.ray }}" --dir "$dir"
+          gh release download "$RAY_TAG" --repo ray-language/raylang --pattern "${{ matrix.ray }}" --dir "$dir"
           cd "$dir"
           case "${{ matrix.ray }}" in
             *.zip)
